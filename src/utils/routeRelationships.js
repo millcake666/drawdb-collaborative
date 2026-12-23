@@ -16,6 +16,8 @@ const MAX_LABEL_CHARS = 28;
 const LABEL_HEIGHT = 16;
 const LABEL_CHAR_WIDTH = 6.0;
 const BADGE_MIN_DIST = 22;
+const MIN_PARALLEL_VERT_GAP = 18;
+const MIN_PARALLEL_HORIZ_GAP = 16;
 
 function rectOverlapsRect(a, b, pad = 0) {
   return !(
@@ -100,7 +102,7 @@ function declumpCardinalityBadges(entries) {
     return hits;
   };
   const countOtherWireHits = (p, entryId) => {
-    const r = { x: p.x - 10, y: p.y - 9, width: 20, height: 18 };
+    const r = { x: p.x - 14, y: p.y - 13, width: 28, height: 26 };
     let hits = 0;
     for (let i = 0; i < allSegments.length; i++) {
       const s = allSegments[i];
@@ -128,7 +130,7 @@ function declumpCardinalityBadges(entries) {
       if (origBadgeHits > 0 || origWireHits > 0) {
         let bestPt = origPt;
         let bestPenalty = origBadgeHits * 1000 + origWireHits * 200;
-        for (const shift of [18, 36, 54, 72]) {
+        for (const shift of [16, 28, 40, 52, 64, 76, 88, 100]) {
           const dist = isStart
             ? clampDist(baseOffset + shift, entry.totalLen)
             : clampDist(entry.totalLen - baseOffset - shift, entry.totalLen);
@@ -160,6 +162,183 @@ function declumpCardinalityBadges(entries) {
     width: 24,
     height: 20,
   }));
+}
+
+function separateParallelSegments(entries, allRects, metaById) {
+  const autoEntries = entries
+    .filter((e) => !e.isCustom && Array.isArray(e.points) && e.points.length >= 4)
+    .sort((a, b) => a.totalLen - b.totalLen);
+
+  const dirty = new Set();
+
+  const buildObstacles = (meta, candPoints) => {
+    let envMinX = Infinity;
+    let envMaxX = -Infinity;
+    let envMinY = Infinity;
+    let envMaxY = -Infinity;
+    for (const p of candPoints) {
+      if (p.x < envMinX) envMinX = p.x;
+      if (p.x > envMaxX) envMaxX = p.x;
+      if (p.y < envMinY) envMinY = p.y;
+      if (p.y > envMaxY) envMaxY = p.y;
+    }
+    envMinX -= 40;
+    envMaxX += 40;
+    envMinY -= 40;
+    envMaxY += 40;
+    return allRects.filter(
+      (r) =>
+        r.id !== meta.sKey &&
+        r.id !== meta.eKey &&
+        r.right >= envMinX &&
+        r.x <= envMaxX &&
+        r.bottom >= envMinY &&
+        r.y <= envMaxY,
+    );
+  };
+
+  // Pass 1: separate overlapping / near-overlapping interior vertical segments
+  const committedVerts = [];
+  const vertOffsets = [18, -18, 36, -36, 54, -54, 72, -72, 90, -90, 108, -108, 126, -126];
+
+  for (const entry of autoEntries) {
+    const meta = metaById.get(entry.id);
+    if (!meta) continue;
+    const pts = entry.points;
+
+    for (let i = 1; i <= pts.length - 3; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if (Math.abs(a.x - b.x) >= 0.5 || Math.abs(a.y - b.y) <= 4) continue;
+
+      const origX = a.x;
+      const minY = Math.min(a.y, b.y);
+      const maxY = Math.max(a.y, b.y);
+
+      const getConflict = (x) =>
+        committedVerts.find(
+          (v) =>
+            v.id !== entry.id &&
+            Math.abs(v.x - x) < MIN_PARALLEL_VERT_GAP &&
+            Math.min(v.maxY, maxY) - Math.max(v.minY, minY) > 4,
+        );
+
+      let chosenX = origX;
+      const firstConflict = getConflict(origX);
+      if (firstConflict) {
+        const candSet = new Set([
+          firstConflict.x + MIN_PARALLEL_VERT_GAP,
+          firstConflict.x - MIN_PARALLEL_VERT_GAP,
+        ]);
+        for (const off of vertOffsets) candSet.add(origX + off);
+        const candidates = [...candSet].sort(
+          (u, v) => Math.abs(u - origX) - Math.abs(v - origX),
+        );
+
+        const isFirstInterior = i === 1;
+        const isLastInterior = i === pts.length - 3;
+        const startExitRight = origX >= meta.sRect.cx;
+        const endExitRight = origX >= meta.eRect.cx;
+
+        for (const candX of candidates) {
+          if (isFirstInterior) {
+            if (startExitRight && candX < meta.sRect.right + 36) continue;
+            if (!startExitRight && candX > meta.sRect.x - 36) continue;
+          }
+          if (isLastInterior) {
+            if (endExitRight && candX < meta.eRect.right + 36) continue;
+            if (!endExitRight && candX > meta.eRect.x - 36) continue;
+          }
+          if (getConflict(candX)) continue;
+
+          const candPoints = pts.map((p, idx) =>
+            idx === i || idx === i + 1 ? { x: candX, y: p.y } : p,
+          );
+          const obstacles = buildObstacles(meta, candPoints);
+          if (!polylineHitsObstacles(candPoints, obstacles, OBSTACLE_PAD - 2)) {
+            chosenX = Math.round(candX);
+            pts[i] = { x: chosenX, y: pts[i].y };
+            pts[i + 1] = { x: chosenX, y: pts[i + 1].y };
+            dirty.add(entry);
+            break;
+          }
+        }
+      }
+
+      committedVerts.push({ id: entry.id, x: chosenX, minY, maxY });
+    }
+  }
+
+  // Pass 2: separate overlapping / near-overlapping interior horizontal segments
+  const committedHorizs = [];
+  const horizOffsets = [16, -16, 32, -32, 48, -48, 64, -64, 80, -80, 96, -96];
+
+  for (const entry of autoEntries) {
+    const meta = metaById.get(entry.id);
+    if (!meta) continue;
+    const pts = entry.points;
+
+    for (let i = 1; i <= pts.length - 3; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if (Math.abs(a.y - b.y) >= 0.5 || Math.abs(a.x - b.x) <= 4) continue;
+
+      const origY = a.y;
+      const minX = Math.min(a.x, b.x);
+      const maxX = Math.max(a.x, b.x);
+
+      const getConflict = (y) =>
+        committedHorizs.find(
+          (h) =>
+            h.id !== entry.id &&
+            Math.abs(h.y - y) < MIN_PARALLEL_HORIZ_GAP &&
+            Math.min(h.maxX, maxX) - Math.max(h.minX, minX) > 4,
+        );
+
+      let chosenY = origY;
+      const firstConflict = getConflict(origY);
+      if (firstConflict) {
+        const candSet = new Set([
+          firstConflict.y + MIN_PARALLEL_HORIZ_GAP,
+          firstConflict.y - MIN_PARALLEL_HORIZ_GAP,
+        ]);
+        for (const off of horizOffsets) candSet.add(origY + off);
+        const candidates = [...candSet].sort(
+          (u, v) => Math.abs(u - origY) - Math.abs(v - origY),
+        );
+
+        for (const candY of candidates) {
+          if (getConflict(candY)) continue;
+
+          const candPoints = pts.map((p, idx) =>
+            idx === i || idx === i + 1 ? { x: p.x, y: candY } : p,
+          );
+          const obstacles = buildObstacles(meta, candPoints);
+          if (!polylineHitsObstacles(candPoints, obstacles, OBSTACLE_PAD - 2)) {
+            chosenY = Math.round(candY);
+            pts[i] = { x: pts[i].x, y: chosenY };
+            pts[i + 1] = { x: pts[i + 1].x, y: chosenY };
+            dirty.add(entry);
+            break;
+          }
+        }
+      }
+
+      committedHorizs.push({ id: entry.id, y: chosenY, minX, maxX });
+    }
+  }
+
+  for (const entry of dirty) {
+    const simplified = simplifyPoints(entry.points);
+    const totalLen = polylineLength(simplified);
+    const offset = Math.min(CARDINALITY_OFFSET, Math.max(12, totalLen * 0.2));
+    entry.points = simplified;
+    entry.totalLen = totalLen;
+    entry.startCardinality = pointAlongPolyline(simplified, offset);
+    entry.endCardinality = pointAlongPolyline(simplified, Math.max(0, totalLen - offset));
+    entry.labelPoint = longestSegmentMidpoint(simplified);
+    entry.path = pointsToRoundedSvgPath(simplified, CORNER_RADIUS);
+  }
 }
 
 function solveLabelPositions(entries, allRects, cardinalityRects = []) {
@@ -812,6 +991,7 @@ export function routeRelationships({
 
   // Track used bypass corridor offsets so stacked bypasses don't collide
   const usedCorridorCounts = new Map();
+  const metaById = new Map();
 
   for (const item of items) {
     const { rel, sKey, eKey, sRect, eRect, y1, y2, mode } = item;
@@ -1136,6 +1316,7 @@ export function routeRelationships({
     const labelPoint = longestSegmentMidpoint(simplified);
     const path = pointsToRoundedSvgPath(simplified, CORNER_RADIUS);
 
+    metaById.set(rel.id, { sKey, eKey, sRect, eRect });
     result.set(rel.id, {
       id: rel.id,
       name: rel.name || "",
@@ -1154,8 +1335,10 @@ export function routeRelationships({
     });
   }
 
-  // De-clump nearby cardinality badges, then solve collision-free label positions
+  // Separate overlapping / near-overlapping parallel vertical & horizontal segments,
+  // then de-clump cardinality badges and solve collision-free label positions
   const entries = [...result.values()];
+  separateParallelSegments(entries, allRects, metaById);
   const cardinalityRects = declumpCardinalityBadges(entries);
   solveLabelPositions(entries, allRects, cardinalityRects);
 
