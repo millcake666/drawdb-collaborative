@@ -1207,8 +1207,8 @@ export async function computeLayoutCore({
   const clampedSpacing = Number.isFinite(Number(spacingPercent))
     ? Math.min(500, Math.max(5, Number(spacingPercent)))
     : 100;
-  // Current baseline spacing corresponds to 60%; default 100% is ~1.67x more spacious
-  const spacingScale = clampedSpacing / 60;
+  // Calibrated so default 100% equals the previous 75% spacing (1.25x baseline)
+  const spacingScale = clampedSpacing / 80;
 
   // Widen corridors dynamically when label-collision avoidance is enabled, then scale by spacingPercent
   let baseColGap = COL_GAP;
