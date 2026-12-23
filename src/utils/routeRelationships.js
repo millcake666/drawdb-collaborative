@@ -14,7 +14,8 @@ const CORNER_RADIUS = 10;
 const CARDINALITY_OFFSET = 26;
 const MAX_LABEL_CHARS = 28;
 const LABEL_HEIGHT = 20;
-const LABEL_CHAR_WIDTH = 6.5;
+const LABEL_CHAR_WIDTH = 6.8;
+const BADGE_MIN_DIST = 22;
 
 function rectOverlapsRect(a, b, pad = 0) {
   return !(
@@ -35,7 +36,120 @@ function truncateLabel(name) {
   return s.length > MAX_LABEL_CHARS ? `${s.slice(0, MAX_LABEL_CHARS - 1)}…` : s;
 }
 
-function solveLabelPositions(entries, allRects) {
+function segmentIntersectsLabelRect(seg, rect) {
+  if (
+    seg.maxX < rect.x ||
+    seg.minX > rect.x + rect.width ||
+    seg.maxY < rect.y ||
+    seg.minY > rect.y + rect.height
+  ) {
+    return false;
+  }
+  if (seg.horiz) {
+    return (
+      seg.y1 > rect.y &&
+      seg.y1 < rect.y + rect.height &&
+      seg.maxX > rect.x &&
+      seg.minX < rect.x + rect.width
+    );
+  }
+  if (seg.vert) {
+    return (
+      seg.x1 > rect.x &&
+      seg.x1 < rect.x + rect.width &&
+      seg.maxY > rect.y &&
+      seg.minY < rect.y + rect.height
+    );
+  }
+  return true;
+}
+
+function declumpCardinalityBadges(entries) {
+  const placedBadges = [];
+  const minDist = (p) => {
+    let best = Infinity;
+    for (const b of placedBadges) {
+      const d = Math.hypot(p.x - b.x, p.y - b.y);
+      if (d < best) best = d;
+    }
+    return best;
+  };
+
+  const clampDist = (d, totalLen) => {
+    if (totalLen <= 24) return Math.max(0, Math.min(totalLen, d));
+    return Math.max(12, Math.min(totalLen - 12, d));
+  };
+
+  for (const entry of entries) {
+    const baseOffset = Math.min(CARDINALITY_OFFSET, Math.max(12, entry.totalLen * 0.2));
+
+    for (const isStart of [true, false]) {
+      const key = isStart ? "startCardinality" : "endCardinality";
+      const origPt = entry[key];
+      let chosen = origPt;
+
+      if (minDist(origPt) < BADGE_MIN_DIST) {
+        let bestPt = origPt;
+        let bestScore = minDist(origPt);
+        for (const shift of [16, 32, 48]) {
+          const dist = isStart
+            ? clampDist(baseOffset + shift, entry.totalLen)
+            : clampDist(entry.totalLen - baseOffset - shift, entry.totalLen);
+          const cand = pointAlongPolyline(entry.points, dist);
+          const d = minDist(cand);
+          if (d >= BADGE_MIN_DIST) {
+            bestPt = cand;
+            bestScore = d;
+            break;
+          }
+          if (d > bestScore) {
+            bestPt = cand;
+            bestScore = d;
+          }
+        }
+        chosen = bestPt;
+        entry[key] = chosen;
+      }
+
+      placedBadges.push({ x: chosen.x, y: chosen.y });
+    }
+  }
+
+  return placedBadges.map((p) => ({
+    x: p.x - 12,
+    y: p.y - 10,
+    width: 24,
+    height: 20,
+  }));
+}
+
+function solveLabelPositions(entries, allRects, cardinalityRects = []) {
+  // Build flat wire segment list for fast wire-crossing scoring
+  const allSegments = [];
+  for (const entry of entries) {
+    const pts = entry.points;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const dx = Math.abs(b.x - a.x);
+      const dy = Math.abs(b.y - a.y);
+      if (dx < 0.5 && dy < 0.5) continue;
+      allSegments.push({
+        id: entry.id,
+        x1: a.x,
+        y1: a.y,
+        x2: b.x,
+        y2: b.y,
+        minX: Math.min(a.x, b.x),
+        maxX: Math.max(a.x, b.x),
+        minY: Math.min(a.y, b.y),
+        maxY: Math.max(a.y, b.y),
+        horiz: dy < 0.5,
+        vert: dx < 0.5,
+      });
+    }
+  }
+
   // Shortest edges get first pick inside tight corridors
   const sorted = [...entries].sort((a, b) => a.totalLen - b.totalLen);
   const placedLabels = [];
@@ -50,12 +164,12 @@ function solveLabelPositions(entries, allRects) {
       continue;
     }
 
-    const labelWidth = Math.max(40, Math.round(labelText.length * LABEL_CHAR_WIDTH + 14));
+    const labelWidth = Math.max(40, Math.round(labelText.length * LABEL_CHAR_WIDTH + 18));
     const labelHeight = LABEL_HEIGHT;
     const pts = entry.points;
+    const mid = entry.labelPoint;
 
     const candidates = [];
-    // Priority 1: horizontal segments (wide enough for crisp pills)
     const horizSegs = [];
     const vertSegs = [];
     for (let i = 0; i < pts.length - 1; i++) {
@@ -71,69 +185,165 @@ function solveLabelPositions(entries, allRects) {
     horizSegs.sort((u, v) => v.len - u.len);
     vertSegs.sort((u, v) => v.len - u.len);
 
+    // Priority 1: cleanly above / below horizontal segments, then directly on segment
     for (const seg of horizSegs) {
       const ts = seg.len >= 120 ? [0.5, 0.32, 0.68, 0.2, 0.8] : [0.5, 0.3, 0.7];
       for (const t of ts) {
         const cx = seg.a.x + (seg.b.x - seg.a.x) * t;
-        const cy = seg.a.y;
-        candidates.push({ x: cx, y: cy });
-      }
-    }
-    for (const seg of vertSegs) {
-      const ts = seg.len >= 140 ? [0.5, 0.3, 0.7, 0.18, 0.82] : [0.5, 0.32, 0.68];
-      for (const t of ts) {
-        const cx = seg.a.x;
-        const cy = seg.a.y + (seg.b.y - seg.a.y) * t;
-        candidates.push({ x: cx, y: cy });
+        const sy = seg.a.y;
+        candidates.push({ x: cx, y: sy - 13 });
+        candidates.push({ x: cx, y: sy + 13 });
+        candidates.push({ x: cx, y: sy });
       }
     }
 
-    // Priority 2: clean perpendicular nudges off segment midpoints (handles tight self-loops & dense corridors)
-    const mid = entry.labelPoint;
+    // Priority 2: beside vertical segments
+    const vertOffset = labelWidth / 2 + 10;
+    for (const seg of vertSegs) {
+      const ts = seg.len >= 140 ? [0.5, 0.3, 0.7, 0.18, 0.82] : [0.5, 0.32, 0.68];
+      for (const t of ts) {
+        const sx = seg.a.x;
+        const cy = seg.a.y + (seg.b.y - seg.a.y) * t;
+        candidates.push({ x: sx + vertOffset, y: cy });
+        candidates.push({ x: sx - vertOffset, y: cy });
+      }
+    }
+
+    // Priority 3: perpendicular nudges off longest segment midpoints + overall corridor midpoint
     for (const seg of [...horizSegs, ...vertSegs].slice(0, 3)) {
       const mx = (seg.a.x + seg.b.x) / 2;
       const my = (seg.a.y + seg.b.y) / 2;
       if (Math.abs(seg.a.y - seg.b.y) < 0.5) {
-        for (const dy of [-18, 18, -36, 36, -54, 54]) {
+        for (const dy of [-30, 30, -52, 52, -74, 74]) {
           candidates.push({ x: mx, y: my + dy });
         }
       } else {
-        for (const dx of [labelWidth / 2 + 10, -(labelWidth / 2 + 10), 0]) {
-          for (const dy of [0, -24, 24, -48, 48]) {
+        for (const dx of [vertOffset, -vertOffset]) {
+          for (const dy of [-30, 30, -52, 52, -74, 74]) {
             candidates.push({ x: mx + dx, y: my + dy });
           }
         }
       }
     }
-
-    let chosen = null;
-    for (const cand of candidates) {
-      const rect = buildLabelRect(cand.x, cand.y, labelWidth, labelHeight);
-      const hitsTable = allRects.some((r) => rectOverlapsRect(rect, r, 6));
-      if (hitsTable) continue;
-      const hitsLabel = placedLabels.some((r) => rectOverlapsRect(rect, r, 4));
-      if (hitsLabel) continue;
-      chosen = { x: cand.x, y: cand.y, rect, overflow: false };
-      break;
+    const pStart = pts[0];
+    const pEnd = pts[pts.length - 1];
+    if (pStart && pEnd && Math.abs(pStart.x - pEnd.x) > labelWidth + 36) {
+      const cx = (pStart.x + pEnd.x) / 2;
+      const cyBase = (pStart.y + pEnd.y) / 2;
+      for (const dy of [0, -28, 28, -50, 50, -72, 72]) {
+        candidates.push({ x: cx, y: cyBase + dy });
+      }
     }
 
-    if (!chosen) {
-      // Fallback: avoid tables even if crowded among labels, mark overflow so UI can hide cleanly unless hovered
-      let tableFree = null;
-      for (const cand of candidates) {
-        const rect = buildLabelRect(cand.x, cand.y, labelWidth, labelHeight);
-        if (!allRects.some((r) => rectOverlapsRect(rect, r, 4))) {
-          tableFree = { x: cand.x, y: cand.y, rect, overflow: true };
-          break;
+    // Deduplicate candidate positions (rounded to 1px) and compute envelope for fast wire filtering
+    const seen = new Set();
+    const uniqCandidates = [];
+    let envMinX = Infinity;
+    let envMaxX = -Infinity;
+    let envMinY = Infinity;
+    let envMaxY = -Infinity;
+    for (const c of candidates) {
+      const key = `${Math.round(c.x)},${Math.round(c.y)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const rect = buildLabelRect(c.x, c.y, labelWidth, labelHeight);
+      uniqCandidates.push({ x: c.x, y: c.y, rect });
+      if (rect.x < envMinX) envMinX = rect.x;
+      if (rect.x + rect.width > envMaxX) envMaxX = rect.x + rect.width;
+      if (rect.y < envMinY) envMinY = rect.y;
+      if (rect.y + rect.height > envMaxY) envMaxY = rect.y + rect.height;
+    }
+
+    const nearbyOtherSegs = allSegments.filter(
+      (s) =>
+        s.id !== entry.id &&
+        s.maxX >= envMinX &&
+        s.minX <= envMaxX &&
+        s.maxY >= envMinY &&
+        s.minY <= envMaxY,
+    );
+    const nearbyTables = allRects.filter(
+      (r) =>
+        r.right + 18 >= envMinX &&
+        r.x - 18 <= envMaxX &&
+        r.bottom + 18 >= envMinY &&
+        r.y - 18 <= envMaxY,
+    );
+    const nearbyBadges = cardinalityRects.filter(
+      (r) =>
+        r.x + r.width + 8 >= envMinX &&
+        r.x - 8 <= envMaxX &&
+        r.y + r.height + 8 >= envMinY &&
+        r.y - 8 <= envMaxY,
+    );
+    const nearbyLabels = placedLabels.filter(
+      (r) =>
+        r.x + r.width + 10 >= envMinX &&
+        r.x - 10 <= envMaxX &&
+        r.y + r.height + 10 >= envMinY &&
+        r.y - 10 <= envMaxY,
+    );
+
+    const pickBest = (tablePad) => {
+      let best = null;
+      let bestCrossings = Infinity;
+      let bestDist = Infinity;
+
+      for (const cand of uniqCandidates) {
+        const rect = cand.rect;
+        let blocked = false;
+        for (let i = 0; i < nearbyTables.length; i++) {
+          if (rectOverlapsRect(rect, nearbyTables[i], tablePad)) {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) continue;
+        for (let i = 0; i < nearbyLabels.length; i++) {
+          if (rectOverlapsRect(rect, nearbyLabels[i], 10)) {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) continue;
+        for (let i = 0; i < nearbyBadges.length; i++) {
+          if (rectOverlapsRect(rect, nearbyBadges[i], 8)) {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) continue;
+
+        let crossings = 0;
+        for (let i = 0; i < nearbyOtherSegs.length; i++) {
+          if (segmentIntersectsLabelRect(nearbyOtherSegs[i], rect)) {
+            crossings += 1;
+            if (crossings > bestCrossings) break;
+          }
+        }
+        const dist = Math.hypot(cand.x - mid.x, cand.y - mid.y);
+        if (
+          crossings < bestCrossings ||
+          (crossings === bestCrossings && dist < bestDist)
+        ) {
+          bestCrossings = crossings;
+          bestDist = dist;
+          best = { x: cand.x, y: cand.y, rect, overflow: false };
+          // Fast exit only if 0 crossings and right near midpoint
+          if (bestCrossings === 0 && bestDist <= 14) break;
         }
       }
-      chosen = tableFree || {
+      return best;
+    };
+
+    const chosen =
+      pickBest(18) ||
+      pickBest(10) || {
         x: mid.x,
         y: mid.y,
         rect: buildLabelRect(mid.x, mid.y, labelWidth, labelHeight),
         overflow: true,
       };
-    }
 
     if (!chosen.overflow) {
       placedLabels.push(chosen.rect);
@@ -754,8 +964,10 @@ export function routeRelationships({
     });
   }
 
-  // Global collision-free placement for relationship label badges
-  solveLabelPositions([...result.values()], allRects);
+  // De-clump nearby cardinality badges, then solve collision-free label positions
+  const entries = [...result.values()];
+  const cardinalityRects = declumpCardinalityBadges(entries);
+  solveLabelPositions(entries, allRects, cardinalityRects);
 
   return result;
 }

@@ -158,15 +158,56 @@ function snapAndRefineColumns(
 
   const keySet = new Set(tableKeys);
   const undirectedAdj = new Map(tableKeys.map((k) => [k, new Map()]));
-  const topoScore = new Map(tableKeys.map((k) => [k, 0]));
+  const outChildren = new Map(tableKeys.map((k) => [k, new Set()]));
+  const inCount = new Map(tableKeys.map((k) => [k, 0]));
 
   for (const e of internalEdges) {
     if (!keySet.has(e.parent) || !keySet.has(e.child) || e.parent === e.child) continue;
     const w = e.weight ?? 1;
     undirectedAdj.get(e.parent).set(e.child, (undirectedAdj.get(e.parent).get(e.child) ?? 0) + w);
     undirectedAdj.get(e.child).set(e.parent, (undirectedAdj.get(e.child).get(e.parent) ?? 0) + w);
-    topoScore.set(e.child, topoScore.get(e.child) + 1);
-    topoScore.set(e.parent, topoScore.get(e.parent) - 1);
+    if (!outChildren.get(e.parent).has(e.child)) {
+      outChildren.get(e.parent).add(e.child);
+      inCount.set(e.child, inCount.get(e.child) + 1);
+    }
+  }
+
+  // Cycle-safe longest-path topological depth (Kahn relaxation with cycle breaker)
+  const depth = new Map(tableKeys.map((k) => [k, 0]));
+  const remIn = new Map(inCount);
+  const remaining = new Set(tableKeys);
+  const queue = tableKeys.filter((k) => remIn.get(k) === 0);
+
+  while (remaining.size > 0) {
+    if (queue.length === 0) {
+      // Break cycle by picking remaining node with smallest remaining in-degree
+      let pick = null;
+      let minDeg = Infinity;
+      for (const k of remaining) {
+        const d = remIn.get(k);
+        if (d < minDeg) {
+          minDeg = d;
+          pick = k;
+        }
+      }
+      queue.push(pick);
+    }
+    const u = queue.shift();
+    if (!remaining.has(u)) continue;
+    remaining.delete(u);
+    const du = depth.get(u);
+    for (const v of outChildren.get(u)) {
+      if (!remaining.has(v)) continue;
+      if (du + 1 > depth.get(v)) depth.set(v, du + 1);
+      const nextIn = remIn.get(v) - 1;
+      remIn.set(v, nextIn);
+      if (nextIn <= 0) queue.push(v);
+    }
+  }
+
+  let maxDepth = 0;
+  for (const d of depth.values()) {
+    if (d > maxDepth) maxDepth = d;
   }
 
   // Ensure natural Left → Right parent-to-child orientation (ELK stress is reflection-invariant)
@@ -188,7 +229,7 @@ function snapAndRefineColumns(
   const cols =
     n <= 3 ? n : Math.max(2, Math.min(4, Math.ceil(Math.sqrt(n * 1.35))));
 
-  // Combine ELK stress X with subtle parent->child topological bias
+  // Blend topological depth (parents left, children right) with ELK stress X
   let minElkX = Infinity;
   let maxElkX = -Infinity;
   for (const k of tableKeys) {
@@ -199,8 +240,12 @@ function snapAndRefineColumns(
   const spanX = Math.max(1, maxElkX - minElkX);
 
   const sortedByX = [...tableKeys].sort((a, b) => {
-    const ax = ((orientedCoords.get(a)?.x ?? 0) - minElkX) / spanX + (topoScore.get(a) ?? 0) * 0.08;
-    const bx = ((orientedCoords.get(b)?.x ?? 0) - minElkX) / spanX + (topoScore.get(b) ?? 0) * 0.08;
+    const aNormElk = ((orientedCoords.get(a)?.x ?? 0) - minElkX) / spanX;
+    const bNormElk = ((orientedCoords.get(b)?.x ?? 0) - minElkX) / spanX;
+    const aNormDepth = maxDepth > 0 ? (depth.get(a) ?? 0) / maxDepth : 0;
+    const bNormDepth = maxDepth > 0 ? (depth.get(b) ?? 0) / maxDepth : 0;
+    const ax = 0.55 * aNormDepth + 0.45 * aNormElk;
+    const bx = 0.55 * bNormDepth + 0.45 * bNormElk;
     if (Math.abs(ax - bx) > 1e-6) return ax - bx;
     return (orientedCoords.get(a)?.y ?? 0) - (orientedCoords.get(b)?.y ?? 0);
   });
@@ -963,8 +1008,8 @@ export async function computeLayoutCore({
       28,
       Math.max(14, ...relationships.map((r) => String(r.name || "").length)),
     );
-    effectiveColGap = Math.min(280, Math.max(185, Math.round(maxLen * 6.6 + 68)));
-    effectiveRowGap = 76;
+    effectiveColGap = Math.min(340, Math.max(248, Math.round(maxLen * 7.2 + 116)));
+    effectiveRowGap = 96;
   }
 
   if (mode === "RIGHT" || mode === "DOWN") {

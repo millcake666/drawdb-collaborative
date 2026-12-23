@@ -1,5 +1,5 @@
 import { memo, useMemo, useRef, useState, useEffect } from "react";
-import { Cardinality, ObjectType, Tab } from "../../data/constants";
+import { Cardinality, ObjectType, Tab, darkBgTheme } from "../../data/constants";
 import { calcPath, calcCompositePath } from "../../utils/calcPath";
 import { useDiagram, useSettings, useLayout, useSelect } from "../../hooks";
 import { useTranslation } from "react-i18next";
@@ -273,9 +273,8 @@ export const RelationshipLabelLayer = memo(function RelationshipLabelLayer({
   if (!settings.showRelationshipLabels) return null;
 
   const isDark = settings.mode === "dark";
-  const bg = isDark ? "#1e2028" : "#ffffff";
-  const border = isDark ? "#3f4451" : "#d4d4d8";
-  const textColor = isDark ? "#e4e4e7" : "#27272a";
+  const bg = isDark ? darkBgTheme : "#ffffff";
+  const textColor = isDark ? "#cbd5e1" : "#3f3f46";
 
   return (
     <g className="pointer-events-none select-none">
@@ -293,12 +292,11 @@ export const RelationshipLabelLayer = memo(function RelationshipLabelLayer({
               y={y - h / 2}
               width={w}
               height={h}
-              rx={5}
-              ry={5}
+              rx={3}
+              ry={3}
               fill={bg}
-              fillOpacity={0.94}
-              stroke={border}
-              strokeWidth={1}
+              fillOpacity={0.9}
+              stroke="none"
             />
             <text
               x={x}
@@ -306,7 +304,7 @@ export const RelationshipLabelLayer = memo(function RelationshipLabelLayer({
               fill={textColor}
               fontSize={11}
               fontWeight={500}
-              fontFamily="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+              fontFamily="ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
               textAnchor="middle"
               dominantBaseline="central"
             >
@@ -319,7 +317,7 @@ export const RelationshipLabelLayer = memo(function RelationshipLabelLayer({
   );
 });
 
-function CardinalityLabel({ x, y, text, r = 12, padding = 14 }) {
+function CardinalityLabel({ x, y, text, r = 9, padding = 10 }) {
   const [textWidth, setTextWidth] = useState(0);
   const textRef = useRef(null);
 
@@ -347,6 +345,7 @@ function CardinalityLabel({ x, y, text, r = 12, padding = 14 }) {
         x={x}
         y={y}
         fill="white"
+        fontSize={11}
         strokeWidth="0.5"
         textAnchor="middle"
         alignmentBaseline="middle"
