@@ -139,7 +139,14 @@ function layoutCostForBuckets(buckets, undirectedAdj, heightByKey) {
  * then apply barycenter sweeps + adjacent-swap 2-opt refinement to minimize edge
  * crossings and Manhattan edge lengths.
  */
-function snapAndRefineColumns(tableKeys, elkCoords, internalEdges, heightByKey, tableWidth) {
+function snapAndRefineColumns(
+  tableKeys,
+  elkCoords,
+  internalEdges,
+  heightByKey,
+  tableWidth,
+  { colGap = COL_GAP, rowGap = ROW_GAP } = {},
+) {
   const positions = new Map();
   const n = tableKeys.length;
   if (n === 0) return { positions, width: 0, height: 0 };
@@ -162,6 +169,21 @@ function snapAndRefineColumns(tableKeys, elkCoords, internalEdges, heightByKey, 
     topoScore.set(e.parent, topoScore.get(e.parent) - 1);
   }
 
+  // Ensure natural Left → Right parent-to-child orientation (ELK stress is reflection-invariant)
+  let flow = 0;
+  for (const e of internalEdges) {
+    if (!keySet.has(e.parent) || !keySet.has(e.child) || e.parent === e.child) continue;
+    const px = elkCoords.get(e.parent)?.x ?? 0;
+    const cx = elkCoords.get(e.child)?.x ?? 0;
+    flow += (cx - px) * (e.weight ?? 1);
+  }
+  const orientedCoords = new Map();
+  const flipX = flow < 0 ? -1 : 1;
+  for (const k of tableKeys) {
+    const c = elkCoords.get(k) ?? { x: 0, y: 0 };
+    orientedCoords.set(k, { x: c.x * flipX, y: c.y });
+  }
+
   // Choose balanced column count (5 tables -> 3 cols, 15 tables -> 4 cols)
   const cols =
     n <= 3 ? n : Math.max(2, Math.min(4, Math.ceil(Math.sqrt(n * 1.35))));
@@ -170,22 +192,22 @@ function snapAndRefineColumns(tableKeys, elkCoords, internalEdges, heightByKey, 
   let minElkX = Infinity;
   let maxElkX = -Infinity;
   for (const k of tableKeys) {
-    const cx = elkCoords.get(k)?.x ?? 0;
+    const cx = orientedCoords.get(k)?.x ?? 0;
     minElkX = Math.min(minElkX, cx);
     maxElkX = Math.max(maxElkX, cx);
   }
   const spanX = Math.max(1, maxElkX - minElkX);
 
   const sortedByX = [...tableKeys].sort((a, b) => {
-    const ax = ((elkCoords.get(a)?.x ?? 0) - minElkX) / spanX + (topoScore.get(a) ?? 0) * 0.04;
-    const bx = ((elkCoords.get(b)?.x ?? 0) - minElkX) / spanX + (topoScore.get(b) ?? 0) * 0.04;
+    const ax = ((orientedCoords.get(a)?.x ?? 0) - minElkX) / spanX + (topoScore.get(a) ?? 0) * 0.08;
+    const bx = ((orientedCoords.get(b)?.x ?? 0) - minElkX) / spanX + (topoScore.get(b) ?? 0) * 0.08;
     if (Math.abs(ax - bx) > 1e-6) return ax - bx;
-    return (elkCoords.get(a)?.y ?? 0) - (elkCoords.get(b)?.y ?? 0);
+    return (orientedCoords.get(a)?.y ?? 0) - (orientedCoords.get(b)?.y ?? 0);
   });
 
   // Partition sorted tables into `cols` height-balanced vertical columns
   const totalHeight = sortedByX.reduce(
-    (sum, k) => sum + (heightByKey.get(k) ?? 160) + ROW_GAP,
+    (sum, k) => sum + (heightByKey.get(k) ?? 160) + rowGap,
     0,
   );
   const targetColHeight = totalHeight / cols;
@@ -196,7 +218,7 @@ function snapAndRefineColumns(tableKeys, elkCoords, internalEdges, heightByKey, 
 
   for (let i = 0; i < sortedByX.length; i++) {
     const k = sortedByX[i];
-    const h = (heightByKey.get(k) ?? 160) + ROW_GAP;
+    const h = (heightByKey.get(k) ?? 160) + rowGap;
     const remainingNodes = sortedByX.length - i;
     const remainingCols = cols - currentCol;
     if (
@@ -214,7 +236,7 @@ function snapAndRefineColumns(tableKeys, elkCoords, internalEdges, heightByKey, 
   const buckets = rawBuckets.filter((b) => b.length > 0);
   for (const bucket of buckets) {
     bucket.sort(
-      (a, b) => (elkCoords.get(a)?.y ?? 0) - (elkCoords.get(b)?.y ?? 0),
+      (a, b) => (orientedCoords.get(a)?.y ?? 0) - (orientedCoords.get(b)?.y ?? 0),
     );
   }
 
@@ -272,21 +294,21 @@ function snapAndRefineColumns(tableKeys, elkCoords, internalEdges, heightByKey, 
   }
 
   const colHeights = buckets.map(
-    (b) => b.reduce((sum, k) => sum + (heightByKey.get(k) ?? 160) + ROW_GAP, 0) - ROW_GAP,
+    (b) => b.reduce((sum, k) => sum + (heightByKey.get(k) ?? 160) + rowGap, 0) - rowGap,
   );
   const maxColHeight = Math.max(...colHeights, 0);
 
   for (let c = 0; c < buckets.length; c++) {
-    const x = Math.round(c * (tableWidth + COL_GAP));
+    const x = Math.round(c * (tableWidth + colGap));
     let y = Math.round((maxColHeight - colHeights[c]) / 2);
     for (const k of buckets[c]) {
       positions.set(k, { x, y });
-      y += Math.round((heightByKey.get(k) ?? 160) + ROW_GAP);
+      y += Math.round((heightByKey.get(k) ?? 160) + rowGap);
     }
   }
 
   const width =
-    buckets.length * tableWidth + Math.max(0, buckets.length - 1) * COL_GAP;
+    buckets.length * tableWidth + Math.max(0, buckets.length - 1) * colGap;
   return { positions, width, height: Math.max(0, Math.round(maxColHeight)) };
 }
 
@@ -714,6 +736,150 @@ function resolveFixedOverlaps(movableKeys, fixedRects, heightByKey, tableWidth, 
   }
 }
 
+/**
+ * Reorder non-frozen fields inside each unlocked table to align FK ports with
+ * their connected remote fields and minimize vertical wire crossings.
+ * Keeps `freezeTop` fields pinned at the top and `freezeBottom` at the bottom.
+ */
+export function reorderTableFields({
+  tables = [],
+  positions = new Map(),
+  relationships = [],
+  freezeTop = ["id"],
+  freezeBottom = ["created_at", "updated_at"],
+} = {}) {
+  const topOrder = (freezeTop || []).map((s) => String(s).trim().toLowerCase()).filter(Boolean);
+  const topRank = new Map(topOrder.map((name, i) => [name, i]));
+  const bottomOrder = (freezeBottom || []).map((s) => String(s).trim().toLowerCase()).filter(Boolean);
+  const bottomRank = new Map(bottomOrder.map((name, i) => [name, i]));
+
+  const workingFields = new Map();
+  const tablePosY = new Map();
+  const tableByKey = new Map();
+  const numericRefTables = new Set();
+
+  for (const t of tables) {
+    const key = String(t.id);
+    tableByKey.set(key, t);
+    workingFields.set(key, [...(t.fields || [])]);
+    tablePosY.set(key, positions.get(key)?.y ?? t.y ?? 0);
+  }
+
+  // Build field-level adjacency using relationship pairs
+  const fieldAdj = new Map(); // `${tKey}:${fieldId}` -> [{ otherTKey, otherFieldId }]
+  const addLink = (tk1, fid1, tk2, fid2) => {
+    if (typeof fid1 === "number" || typeof fid2 === "number") {
+      numericRefTables.add(tk1);
+      numericRefTables.add(tk2);
+      return;
+    }
+    const a = `${tk1}:${String(fid1)}`;
+    const b = `${tk2}:${String(fid2)}`;
+    if (!fieldAdj.has(a)) fieldAdj.set(a, []);
+    if (!fieldAdj.has(b)) fieldAdj.set(b, []);
+    fieldAdj.get(a).push({ otherTKey: tk2, otherFieldId: String(fid2) });
+    fieldAdj.get(b).push({ otherTKey: tk1, otherFieldId: String(fid1) });
+  };
+
+  for (const rel of relationships) {
+    const sk = String(rel.startTableId);
+    const ek = String(rel.endTableId);
+    if (!tableByKey.has(sk) || !tableByKey.has(ek)) continue;
+    const pairs =
+      Array.isArray(rel.fields) && rel.fields.length > 0
+        ? rel.fields
+        : [{ startFieldId: rel.startFieldId, endFieldId: rel.endFieldId }];
+    for (const pair of pairs) {
+      if (pair.startFieldId != null && pair.endFieldId != null) {
+        addLink(sk, pair.startFieldId, ek, pair.endFieldId);
+      }
+    }
+  }
+
+  const fieldY = (tKey, fid) => {
+    const list = workingFields.get(tKey) || [];
+    const idx = list.findIndex((f) => String(f.id) === String(fid));
+    const safeIdx = idx >= 0 ? idx : 0;
+    return (tablePosY.get(tKey) ?? 0) + 57 + safeIdx * 37 + 18;
+  };
+
+  // 2 iterative passes so connected tables mutually align their ports
+  for (let pass = 0; pass < 2; pass++) {
+    for (const t of tables) {
+      const tKey = String(t.id);
+      if (t.hidden || t.locked || numericRefTables.has(tKey)) continue;
+      const fields = workingFields.get(tKey) || [];
+      if (fields.length <= 2) continue;
+
+      const topFields = [];
+      const bottomFields = [];
+      const middleFields = [];
+
+      for (const f of fields) {
+        const lower = String(f.name || "").trim().toLowerCase();
+        if (topRank.has(lower)) {
+          topFields.push(f);
+        } else if (bottomRank.has(lower)) {
+          bottomFields.push(f);
+        } else {
+          middleFields.push(f);
+        }
+      }
+
+      topFields.sort(
+        (a, b) =>
+          topRank.get(String(a.name).trim().toLowerCase()) -
+          topRank.get(String(b.name).trim().toLowerCase()),
+      );
+      bottomFields.sort(
+        (a, b) =>
+          bottomRank.get(String(a.name).trim().toLowerCase()) -
+          bottomRank.get(String(b.name).trim().toLowerCase()),
+      );
+
+      const linkedMiddle = [];
+      const unlinkedMiddle = [];
+      for (const f of middleFields) {
+        const links = fieldAdj.get(`${tKey}:${String(f.id)}`);
+        if (links && links.length > 0) {
+          let sumY = 0;
+          let count = 0;
+          for (const ln of links) {
+            sumY += fieldY(ln.otherTKey, ln.otherFieldId);
+            count += 1;
+          }
+          linkedMiddle.push({ field: f, targetY: count > 0 ? sumY / count : 0 });
+        } else {
+          unlinkedMiddle.push(f);
+        }
+      }
+
+      linkedMiddle.sort((a, b) => a.targetY - b.targetY);
+
+      const nextFields = [
+        ...topFields,
+        ...linkedMiddle.map((item) => item.field),
+        ...unlinkedMiddle,
+        ...bottomFields,
+      ];
+      workingFields.set(tKey, nextFields);
+    }
+  }
+
+  const reorderedFieldsById = {};
+  for (const t of tables) {
+    const tKey = String(t.id);
+    if (t.hidden || t.locked || numericRefTables.has(tKey)) continue;
+    const orig = t.fields || [];
+    const next = workingFields.get(tKey) || orig;
+    const changed = next.some((f, idx) => f.id !== orig[idx]?.id);
+    if (changed) {
+      reorderedFieldsById[tKey] = next;
+    }
+  }
+  return reorderedFieldsById;
+}
+
 export async function computeLayoutCore({
   tables = [],
   relationships = [],
@@ -721,6 +887,10 @@ export async function computeLayoutCore({
   tableWidth = DEFAULT_TABLE_WIDTH,
   mode = "SMART_2D",
   respectLocked = true,
+  avoidLabelCollisions = true,
+  reorderFields = false,
+  freezeTop = ["id"],
+  freezeBottom = ["created_at", "updated_at"],
   onProgress = null,
 } = {}) {
   const report = (percent, stage) => {
@@ -785,6 +955,18 @@ export async function computeLayoutCore({
   const positions = new Map();
   let stats = { clusterCount: 1, hubCount: hubs.size, width: 0, height: 0 };
 
+  // Widen corridors dynamically when label-collision avoidance is enabled
+  let effectiveColGap = COL_GAP;
+  let effectiveRowGap = ROW_GAP;
+  if (avoidLabelCollisions && relationships.length > 0) {
+    const maxLen = Math.min(
+      28,
+      Math.max(14, ...relationships.map((r) => String(r.name || "").length)),
+    );
+    effectiveColGap = Math.min(280, Math.max(185, Math.round(maxLen * 6.6 + 68)));
+    effectiveRowGap = 76;
+  }
+
   if (mode === "RIGHT" || mode === "DOWN") {
     report(30, "Running hierarchical ELK layout...");
     const elkDirection = mode === "DOWN" ? "DOWN" : "RIGHT";
@@ -813,8 +995,8 @@ export async function computeLayoutCore({
           "elk.layered.cycleBreaking.strategy": "GREEDY",
           "elk.separateConnectedComponents": "true",
           "elk.spacing.componentComponent": "110",
-          "elk.spacing.nodeNode": "56",
-          "elk.layered.spacing.nodeNodeBetweenLayers": "125",
+          "elk.spacing.nodeNode": String(effectiveRowGap),
+          "elk.layered.spacing.nodeNodeBetweenLayers": String(effectiveColGap),
           "elk.padding": `[top=${PADDING},left=${PADDING},bottom=${PADDING},right=${PADDING}]`,
         },
         children: connectedNonHub.map((k) => ({
@@ -942,6 +1124,7 @@ export async function computeLayoutCore({
           internalEdges,
           heightByKey,
           tableWidth,
+          { colGap: effectiveColGap, rowGap: effectiveRowGap },
         );
         laidOutClusters.push({ ...cluster, ...refined });
       } else {
@@ -986,11 +1169,30 @@ export async function computeLayoutCore({
   }));
   resolveFixedOverlaps(movableKeys, fixedRects, heightByKey, tableWidth, positions);
 
+  let reorderedFieldsById = {};
+  if (reorderFields) {
+    report(97, "Optimizing field order...");
+    reorderedFieldsById = reorderTableFields({
+      tables,
+      positions,
+      relationships,
+      freezeTop,
+      freezeBottom,
+    });
+  }
+
   const positionsObj = {};
   for (const [k, pos] of positions.entries()) {
     positionsObj[k] = pos;
   }
 
   report(100, "Done");
-  return { positions: positionsObj, stats };
+  return {
+    positions: positionsObj,
+    reorderedFields: reorderedFieldsById,
+    stats: {
+      ...stats,
+      reorderedTables: Object.keys(reorderedFieldsById).length,
+    },
+  };
 }

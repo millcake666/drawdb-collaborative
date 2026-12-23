@@ -7,6 +7,15 @@ export const authApi = {
   me() {
     return apiRequest("/api/auth/me");
   },
+  getPreferences() {
+    return apiRequest("/api/auth/preferences");
+  },
+  updatePreferences(preferences) {
+    return apiRequest("/api/auth/preferences", {
+      method: "PATCH",
+      body: JSON.stringify(preferences),
+    });
+  },
   setup({ name, email, password }) {
     return apiRequest(
       "/api/auth/setup",

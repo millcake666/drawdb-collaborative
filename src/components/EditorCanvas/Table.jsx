@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import {
   Action,
   Tab,
@@ -59,6 +59,23 @@ function Table({
 }) {
   const [hoveredField, setHoveredField] = useState(null);
   const { layout } = useLayout();
+
+  // Never let a field popover get trapped open during trackpad swipe, pan, or blur
+  useEffect(() => {
+    if (hoveredField === null) return;
+    const clearHover = () => {
+      setHoveredField(null);
+      setHoveredTable({ tableId: null, fieldId: null });
+    };
+    window.addEventListener("wheel", clearHover, { capture: true, passive: true });
+    window.addEventListener("pointerdown", clearHover, { capture: true });
+    window.addEventListener("blur", clearHover);
+    return () => {
+      window.removeEventListener("wheel", clearHover, { capture: true });
+      window.removeEventListener("pointerdown", clearHover, { capture: true });
+      window.removeEventListener("blur", clearHover);
+    };
+  }, [hoveredField, setHoveredTable]);
   const {
     database,
     tables,
@@ -291,6 +308,10 @@ function Table({
           lockedByParticipant ? "cursor-not-allowed" : "cursor-move"
         }`}
         onPointerDown={() => onPointerDown?.(tableData)}
+        onPointerLeave={() => {
+          setHoveredField(null);
+          setHoveredTable({ tableId: null, fieldId: null });
+        }}
       >
         <div
           onDoubleClick={openEditor}
@@ -448,6 +469,7 @@ function Table({
             return (
               <Popover
                 key={e.id ?? i}
+                trigger="custom"
                 visible={true}
                 content={
                   <div className="popover-theme">
@@ -517,11 +539,12 @@ function Table({
                 }
                 position="right"
                 showArrow
-                style={
-                  isRtl(i18n.language)
+                style={{
+                  pointerEvents: "none",
+                  ...(isRtl(i18n.language)
                     ? { direction: "rtl" }
-                    : { direction: "ltr" }
-                }
+                    : { direction: "ltr" }),
+                }}
               >
                 {field(e, i)}
               </Popover>

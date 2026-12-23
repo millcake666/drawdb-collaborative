@@ -29,6 +29,7 @@ import {
 } from "../hooks";
 import FloatingControls from "./FloatingControls";
 import { Button, Modal, Progress, Tag, Toast } from "@douyinfe/semi-ui";
+import { useAuth } from "../context/AuthContext";
 import { IconAlertTriangle } from "@douyinfe/semi-icons";
 import { useTranslation } from "react-i18next";
 import { databases } from "../data/databases";
@@ -98,6 +99,7 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
     tableLocks,
   } = useCollab();
   const { t, i18n } = useTranslation();
+  const { autoLayoutPrefs } = useAuth();
   const { id: routeDiagramId } = useParams();
   const loadedDiagramId = forcedDiagramId ?? routeDiagramId;
   const editorDiagramMatch = useMatch("/editor/diagrams/:id");
@@ -444,8 +446,14 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
   );
 
   const handleAutoLayout = useCallback(
-    async (mode = "SMART_2D") => {
+    async (optionsOverride = null) => {
       if (layout.readOnly || isAutoLayingOut) return;
+      const resolvedOpts =
+        typeof optionsOverride === "string"
+          ? { ...autoLayoutPrefs, mode: optionsOverride }
+          : { ...autoLayoutPrefs, ...(optionsOverride || {}) };
+      const mode = resolvedOpts.mode || "SMART_2D";
+
       const movableTables = tables.filter((tbl) => !tbl.hidden && !tbl.locked);
       if (movableTables.length < 2) {
         Toast.info("Add at least 2 unlocked tables to auto-arrange.");
@@ -485,27 +493,46 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
           locksAcquired = true;
         }
 
-        const { positionsById, laidOutTables, stats } = await computeAutoLayout({
-          tables,
-          relationships,
-          tableWidth: settings.tableWidth,
-          showComments: settings.showComments,
-          mode,
-          respectLocked: true,
-          onProgress: (p) => setAutoLayoutProgress(p),
-        });
+        const { positionsById, reorderedFieldsById, laidOutTables, stats } =
+          await computeAutoLayout({
+            tables,
+            relationships,
+            tableWidth: settings.tableWidth,
+            showComments: settings.showComments,
+            mode,
+            respectLocked: true,
+            avoidLabelCollisions: resolvedOpts.avoidLabelCollisions,
+            reorderFields: resolvedOpts.reorderFields,
+            freezeTop: resolvedOpts.freezeTop,
+            freezeBottom: resolvedOpts.freezeBottom,
+            onProgress: (p) => setAutoLayoutProgress(p),
+          });
 
         setAutoLayoutProgress({ percent: 98, stage: "Applying positions..." });
         setUndoStack((prev) => [
           ...prev,
           {
             bulk: true,
-            elements: movableTables.map((tbl) => ({
-              type: ObjectType.TABLE,
-              id: tbl.id,
-              undo: { x: tbl.x, y: tbl.y },
-              redo: positionsById.get(tbl.id) ?? { x: tbl.x, y: tbl.y },
-            })),
+            elements: movableTables.map((tbl) => {
+              const nextPos = positionsById.get(tbl.id) ?? {
+                x: tbl.x,
+                y: tbl.y,
+              };
+              const nextFields = reorderedFieldsById?.get(tbl.id);
+              return {
+                type: ObjectType.TABLE,
+                id: tbl.id,
+                undo: {
+                  x: tbl.x,
+                  y: tbl.y,
+                  ...(nextFields ? { fields: tbl.fields } : {}),
+                },
+                redo: {
+                  ...nextPos,
+                  ...(nextFields ? { fields: nextFields } : {}),
+                },
+              };
+            }),
             message: "Auto layout",
           },
         ]);
@@ -533,7 +560,11 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
             : mode === "RIGHT"
               ? "Left → Right"
               : `Smart 2D (${stats?.clusterCount ?? 1} groups)`;
-        Toast.success(`Tables arranged: ${label}`);
+        const extra =
+          stats?.reorderedTables > 0
+            ? `, ${stats.reorderedTables} tables reordered`
+            : "";
+        Toast.success(`Tables arranged: ${label}${extra}`);
       } catch (error) {
         console.error("auto-layout failed:", error);
         Toast.error("Failed to arrange tables.");
@@ -548,6 +579,7 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
     [
       layout.readOnly,
       isAutoLayingOut,
+      autoLayoutPrefs,
       tables,
       relationships,
       connectionState,

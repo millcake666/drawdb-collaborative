@@ -15,7 +15,7 @@ import {
 import { Toast } from "@douyinfe/semi-ui";
 import Table from "./Table";
 import Area from "./Area";
-import Relationship from "./Relationship";
+import Relationship, { RelationshipLabelLayer } from "./Relationship";
 import Note from "./Note";
 import {
   useCanvas,
@@ -66,6 +66,7 @@ const DiagramScene = memo(function DiagramScene({
           key={e.id}
           data={e}
           routed={routedRelationships.get(e.id)}
+          showInlineLabel={!routedRelationships.get(e.id)}
         />
       ))}
       {tables.map((table) => (
@@ -78,6 +79,10 @@ const DiagramScene = memo(function DiagramScene({
           onPointerDown={() => onElementPointerDown(table, ObjectType.TABLE)}
         />
       ))}
+      <RelationshipLabelLayer
+        relationships={relationships}
+        routedRelationships={routedRelationships}
+      />
       <Slot name="svg-overlay" />
       {notes.map((n) => (
         <Note

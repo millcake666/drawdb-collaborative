@@ -12,6 +12,141 @@ const OBSTACLE_PAD = 12;
 const LANE_STEP = 14;
 const CORNER_RADIUS = 10;
 const CARDINALITY_OFFSET = 26;
+const MAX_LABEL_CHARS = 28;
+const LABEL_HEIGHT = 20;
+const LABEL_CHAR_WIDTH = 6.5;
+
+function rectOverlapsRect(a, b, pad = 0) {
+  return !(
+    a.x + a.width + pad <= b.x ||
+    b.x + b.width + pad <= a.x ||
+    a.y + a.height + pad <= b.y ||
+    b.y + b.height + pad <= a.y
+  );
+}
+
+function buildLabelRect(cx, cy, width, height) {
+  return { x: cx - width / 2, y: cy - height / 2, width, height };
+}
+
+function truncateLabel(name) {
+  const s = String(name || "").trim();
+  if (!s) return "";
+  return s.length > MAX_LABEL_CHARS ? `${s.slice(0, MAX_LABEL_CHARS - 1)}…` : s;
+}
+
+function solveLabelPositions(entries, allRects) {
+  // Shortest edges get first pick inside tight corridors
+  const sorted = [...entries].sort((a, b) => a.totalLen - b.totalLen);
+  const placedLabels = [];
+
+  for (const entry of sorted) {
+    const labelText = truncateLabel(entry.name);
+    if (!labelText) {
+      entry.labelText = "";
+      entry.labelWidth = 0;
+      entry.labelHeight = 0;
+      entry.labelOverflow = false;
+      continue;
+    }
+
+    const labelWidth = Math.max(40, Math.round(labelText.length * LABEL_CHAR_WIDTH + 14));
+    const labelHeight = LABEL_HEIGHT;
+    const pts = entry.points;
+
+    const candidates = [];
+    // Priority 1: horizontal segments (wide enough for crisp pills)
+    const horizSegs = [];
+    const vertSegs = [];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (Math.abs(a.y - b.y) < 0.5 && len >= 36) {
+        horizSegs.push({ a, b, len });
+      } else if (Math.abs(a.x - b.x) < 0.5 && len >= 32) {
+        vertSegs.push({ a, b, len });
+      }
+    }
+    horizSegs.sort((u, v) => v.len - u.len);
+    vertSegs.sort((u, v) => v.len - u.len);
+
+    for (const seg of horizSegs) {
+      const ts = seg.len >= 120 ? [0.5, 0.32, 0.68, 0.2, 0.8] : [0.5, 0.3, 0.7];
+      for (const t of ts) {
+        const cx = seg.a.x + (seg.b.x - seg.a.x) * t;
+        const cy = seg.a.y;
+        candidates.push({ x: cx, y: cy });
+      }
+    }
+    for (const seg of vertSegs) {
+      const ts = seg.len >= 140 ? [0.5, 0.3, 0.7, 0.18, 0.82] : [0.5, 0.32, 0.68];
+      for (const t of ts) {
+        const cx = seg.a.x;
+        const cy = seg.a.y + (seg.b.y - seg.a.y) * t;
+        candidates.push({ x: cx, y: cy });
+      }
+    }
+
+    // Priority 2: clean perpendicular nudges off segment midpoints (handles tight self-loops & dense corridors)
+    const mid = entry.labelPoint;
+    for (const seg of [...horizSegs, ...vertSegs].slice(0, 3)) {
+      const mx = (seg.a.x + seg.b.x) / 2;
+      const my = (seg.a.y + seg.b.y) / 2;
+      if (Math.abs(seg.a.y - seg.b.y) < 0.5) {
+        for (const dy of [-18, 18, -36, 36, -54, 54]) {
+          candidates.push({ x: mx, y: my + dy });
+        }
+      } else {
+        for (const dx of [labelWidth / 2 + 10, -(labelWidth / 2 + 10), 0]) {
+          for (const dy of [0, -24, 24, -48, 48]) {
+            candidates.push({ x: mx + dx, y: my + dy });
+          }
+        }
+      }
+    }
+
+    let chosen = null;
+    for (const cand of candidates) {
+      const rect = buildLabelRect(cand.x, cand.y, labelWidth, labelHeight);
+      const hitsTable = allRects.some((r) => rectOverlapsRect(rect, r, 6));
+      if (hitsTable) continue;
+      const hitsLabel = placedLabels.some((r) => rectOverlapsRect(rect, r, 4));
+      if (hitsLabel) continue;
+      chosen = { x: cand.x, y: cand.y, rect, overflow: false };
+      break;
+    }
+
+    if (!chosen) {
+      // Fallback: avoid tables even if crowded among labels, mark overflow so UI can hide cleanly unless hovered
+      let tableFree = null;
+      for (const cand of candidates) {
+        const rect = buildLabelRect(cand.x, cand.y, labelWidth, labelHeight);
+        if (!allRects.some((r) => rectOverlapsRect(rect, r, 4))) {
+          tableFree = { x: cand.x, y: cand.y, rect, overflow: true };
+          break;
+        }
+      }
+      chosen = tableFree || {
+        x: mid.x,
+        y: mid.y,
+        rect: buildLabelRect(mid.x, mid.y, labelWidth, labelHeight),
+        overflow: true,
+      };
+    }
+
+    if (!chosen.overflow) {
+      placedLabels.push(chosen.rect);
+    }
+
+    entry.labelText = labelText;
+    entry.labelWidth = labelWidth;
+    entry.labelHeight = labelHeight;
+    entry.labelPoint = { x: chosen.x, y: chosen.y };
+    entry.labelRect = chosen.rect;
+    entry.labelOverflow = chosen.overflow;
+  }
+}
 
 function buildTableRect(table, relationships, tableWidth, showComments) {
   const height = getTableHeight(table, tableWidth, showComments, relationships);
@@ -603,13 +738,24 @@ export function routeRelationships({
     const path = pointsToRoundedSvgPath(simplified, CORNER_RADIUS);
 
     result.set(rel.id, {
+      id: rel.id,
+      name: rel.name || "",
       path,
       points: simplified,
+      totalLen,
       labelPoint,
       startCardinality,
       endCardinality,
+      labelText: "",
+      labelWidth: 0,
+      labelHeight: 0,
+      labelRect: null,
+      labelOverflow: false,
     });
   }
+
+  // Global collision-free placement for relationship label badges
+  solveLabelPositions([...result.values()], allRects);
 
   return result;
 }

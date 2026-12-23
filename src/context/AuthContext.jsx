@@ -12,6 +12,37 @@ import { authApi } from "../api/auth";
 
 export const AuthContext = createContext(null);
 
+export const DEFAULT_AUTO_LAYOUT_PREFS = {
+  mode: "SMART_2D",
+  avoidLabelCollisions: true,
+  reorderFields: false,
+  freezeTop: ["id"],
+  freezeBottom: ["created_at", "updated_at"],
+};
+
+function mergeAutoLayoutPrefs(raw) {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_AUTO_LAYOUT_PREFS };
+  return {
+    mode: ["SMART_2D", "RIGHT", "DOWN"].includes(raw.mode)
+      ? raw.mode
+      : DEFAULT_AUTO_LAYOUT_PREFS.mode,
+    avoidLabelCollisions:
+      typeof raw.avoidLabelCollisions === "boolean"
+        ? raw.avoidLabelCollisions
+        : DEFAULT_AUTO_LAYOUT_PREFS.avoidLabelCollisions,
+    reorderFields:
+      typeof raw.reorderFields === "boolean"
+        ? raw.reorderFields
+        : DEFAULT_AUTO_LAYOUT_PREFS.reorderFields,
+    freezeTop: Array.isArray(raw.freezeTop)
+      ? raw.freezeTop
+      : [...DEFAULT_AUTO_LAYOUT_PREFS.freezeTop],
+    freezeBottom: Array.isArray(raw.freezeBottom)
+      ? raw.freezeBottom
+      : [...DEFAULT_AUTO_LAYOUT_PREFS.freezeBottom],
+  };
+}
+
 export function useAuth() {
   return useContext(AuthContext);
 }
@@ -85,18 +116,67 @@ export default function AuthContextProvider({ children }) {
     }
   }, []);
 
+  const autoLayoutPrefs = useMemo(
+    () => mergeAutoLayoutPrefs(user?.preferences?.autoLayout),
+    [user?.preferences?.autoLayout],
+  );
+
+  const updateAutoLayoutPrefs = useCallback(
+    async (partial) => {
+      const nextLayout = mergeAutoLayoutPrefs({
+        ...autoLayoutPrefs,
+        ...partial,
+      });
+      setUser((prev) =>
+        prev
+          ? {
+              ...prev,
+              preferences: {
+                ...(prev.preferences || {}),
+                autoLayout: nextLayout,
+              },
+            }
+          : prev,
+      );
+      try {
+        const res = await authApi.updatePreferences({ autoLayout: nextLayout });
+        if (res?.user) {
+          setUser(res.user);
+        }
+        return nextLayout;
+      } catch (err) {
+        console.warn("Failed to persist auto-layout preferences:", err);
+        return nextLayout;
+      }
+    },
+    [autoLayoutPrefs],
+  );
+
   const value = useMemo(
     () => ({
       user,
       authConfig,
       loading,
+      autoLayoutPrefs,
+      updateAutoLayoutPrefs,
       login,
       logout,
       setupAdmin,
       refreshUser,
       reloadAuth: bootstrap,
     }),
-    [user, authConfig, loading, login, logout, setupAdmin, refreshUser, bootstrap],
+    [
+      user,
+      authConfig,
+      loading,
+      autoLayoutPrefs,
+      updateAutoLayoutPrefs,
+      login,
+      logout,
+      setupAdmin,
+      refreshUser,
+      bootstrap,
+    ],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

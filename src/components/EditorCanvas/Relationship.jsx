@@ -13,7 +13,7 @@ import {
 
 const labelFontSize = 16;
 
-function Relationship({ data, routed = null }) {
+function Relationship({ data, routed = null, showInlineLabel = true }) {
   const { settings } = useSettings();
   const { tables, relationships } = useDiagram();
   const { layout } = useLayout();
@@ -208,7 +208,7 @@ function Relationship({ data, routed = null }) {
           fill="none"
           cursor="pointer"
         />
-        {settings.showRelationshipLabels && (
+        {showInlineLabel && settings.showRelationshipLabels && (
           <text
             x={labelX}
             y={labelY}
@@ -260,6 +260,64 @@ function Relationship({ data, routed = null }) {
 }
 
 export default memo(Relationship);
+
+/**
+ * Top SVG layer rendering crisp collision-free pill badges above tables
+ * so FK labels never get hidden behind cards or stacked on top of each other.
+ */
+export const RelationshipLabelLayer = memo(function RelationshipLabelLayer({
+  relationships,
+  routedRelationships,
+}) {
+  const { settings } = useSettings();
+  if (!settings.showRelationshipLabels) return null;
+
+  const isDark = settings.mode === "dark";
+  const bg = isDark ? "#1e2028" : "#ffffff";
+  const border = isDark ? "#3f4451" : "#d4d4d8";
+  const textColor = isDark ? "#e4e4e7" : "#27272a";
+
+  return (
+    <g className="pointer-events-none select-none">
+      {relationships.map((rel) => {
+        const entry = routedRelationships.get(rel.id);
+        if (!entry || !entry.labelText || entry.labelOverflow) return null;
+        const { x, y } = entry.labelPoint;
+        const w = entry.labelWidth;
+        const h = entry.labelHeight;
+        return (
+          <g key={`lbl_${rel.id}`}>
+            <title>{rel.name}</title>
+            <rect
+              x={x - w / 2}
+              y={y - h / 2}
+              width={w}
+              height={h}
+              rx={5}
+              ry={5}
+              fill={bg}
+              fillOpacity={0.94}
+              stroke={border}
+              strokeWidth={1}
+            />
+            <text
+              x={x}
+              y={y}
+              fill={textColor}
+              fontSize={11}
+              fontWeight={500}
+              fontFamily="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+              textAnchor="middle"
+              dominantBaseline="central"
+            >
+              {entry.labelText}
+            </text>
+          </g>
+        );
+      })}
+    </g>
+  );
+});
 
 function CardinalityLabel({ x, y, text, r = 12, padding = 14 }) {
   const [textWidth, setTextWidth] = useState(0);

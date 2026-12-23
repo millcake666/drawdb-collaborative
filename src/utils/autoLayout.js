@@ -11,6 +11,10 @@ export async function computeAutoLayout({
   direction = "SMART_2D",
   mode = null,
   respectLocked = true,
+  avoidLabelCollisions = true,
+  reorderFields = false,
+  freezeTop = ["id"],
+  freezeBottom = ["created_at", "updated_at"],
   onProgress = null,
 } = {}) {
   const resolvedMode = mode || direction || "SMART_2D";
@@ -40,6 +44,10 @@ export async function computeAutoLayout({
           tableWidth,
           mode: resolvedMode,
           respectLocked,
+          avoidLabelCollisions,
+          reorderFields,
+          freezeTop,
+          freezeBottom,
           onProgress,
         })
           .then(resolve)
@@ -53,7 +61,11 @@ export async function computeAutoLayout({
           onProgress?.({ percent: msg.percent, stage: msg.stage });
         } else if (msg.type === "done") {
           worker.terminate();
-          resolve({ positions: msg.positions, stats: msg.stats });
+          resolve({
+            positions: msg.positions,
+            reorderedFields: msg.reorderedFields || {},
+            stats: msg.stats,
+          });
         } else if (msg.type === "error") {
           worker.terminate();
           reject(new Error(msg.message || "Auto-layout worker failed"));
@@ -72,6 +84,10 @@ export async function computeAutoLayout({
         tableWidth,
         mode: resolvedMode,
         respectLocked,
+        avoidLabelCollisions,
+        reorderFields,
+        freezeTop,
+        freezeBottom,
       });
     });
   } else {
@@ -82,22 +98,34 @@ export async function computeAutoLayout({
       tableWidth,
       mode: resolvedMode,
       respectLocked,
+      avoidLabelCollisions,
+      reorderFields,
+      freezeTop,
+      freezeBottom,
       onProgress,
     });
   }
 
   const positionsById = new Map();
+  const reorderedFieldsById = new Map();
   const laidOutTables = tables.map((table) => {
     const key = String(table.id);
-    const nextPos = result.positions?.[key];
-    if (!nextPos || (respectLocked && table.locked) || table.hidden) {
+    if ((respectLocked && table.locked) || table.hidden) {
       return table;
     }
-    positionsById.set(table.id, nextPos);
-    return { ...table, x: nextPos.x, y: nextPos.y };
+    const nextPos = result.positions?.[key];
+    const nextFields = result.reorderedFields?.[key];
+    if (!nextPos && !nextFields) return table;
+    if (nextPos) positionsById.set(table.id, nextPos);
+    if (nextFields) reorderedFieldsById.set(table.id, nextFields);
+    return {
+      ...table,
+      ...(nextPos ? { x: nextPos.x, y: nextPos.y } : {}),
+      ...(nextFields ? { fields: nextFields } : {}),
+    };
   });
 
-  return { positionsById, laidOutTables, stats: result.stats };
+  return { positionsById, reorderedFieldsById, laidOutTables, stats: result.stats };
 }
 
 export function getTablesBoundingBox(

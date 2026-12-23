@@ -25,9 +25,13 @@ export async function initDatabase(pool) {
       auth_provider TEXT NOT NULL DEFAULT 'local' CHECK (auth_provider IN ('local', 'oidc', 'hybrid')),
       oidc_sub TEXT UNIQUE,
       is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      preferences JSONB NOT NULL DEFAULT '{}'::jsonb,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS preferences JSONB NOT NULL DEFAULT '{}'::jsonb;
 
     CREATE TABLE IF NOT EXISTS workspaces (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -107,6 +111,7 @@ export function sanitizeUser(row) {
     role: row.role,
     authProvider: row.auth_provider,
     isActive: row.is_active,
+    preferences: row.preferences || {},
     workspaceCount:
       row.workspace_count !== undefined ? Number(row.workspace_count) : undefined,
     createdAt: row.created_at,
@@ -322,6 +327,17 @@ export function createStore(pool) {
     async deleteUser(id) {
       const result = await pool.query("DELETE FROM users WHERE id = $1", [id]);
       return result.rowCount > 0;
+    },
+
+    async updateUserPreferences(id, preferences) {
+      const { rows } = await pool.query(
+        `UPDATE users
+         SET preferences = $1::jsonb, updated_at = NOW()
+         WHERE id = $2
+         RETURNING *`,
+        [JSON.stringify(preferences || {}), id],
+      );
+      return rows[0] || null;
     },
 
     // --- Workspaces ---

@@ -246,6 +246,81 @@ export async function createApplication({
     });
   });
 
+  const sanitizeFieldList = (raw, fallback) => {
+    if (!Array.isArray(raw)) return fallback;
+    const seen = new Set();
+    const out = [];
+    for (const item of raw) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim().slice(0, 64);
+      if (!trimmed) continue;
+      const lower = trimmed.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      out.push(trimmed);
+      if (out.length >= 30) break;
+    }
+    return out;
+  };
+
+  app.get("/api/auth/preferences", requireAuth, (req, res) => {
+    res.json({ preferences: req.user.preferences || {} });
+  });
+
+  app.patch("/api/auth/preferences", requireAuth, async (req, res, next) => {
+    try {
+      const current = isPlainObject(req.user.preferences)
+        ? req.user.preferences
+        : {};
+      const nextPrefs = { ...current };
+
+      if (isPlainObject(req.body?.autoLayout)) {
+        const incoming = req.body.autoLayout;
+        const prevLayout = isPlainObject(current.autoLayout)
+          ? current.autoLayout
+          : {};
+        const allowedModes = ["SMART_2D", "RIGHT", "DOWN"];
+        nextPrefs.autoLayout = {
+          mode: allowedModes.includes(incoming.mode)
+            ? incoming.mode
+            : allowedModes.includes(prevLayout.mode)
+              ? prevLayout.mode
+              : "SMART_2D",
+          avoidLabelCollisions:
+            typeof incoming.avoidLabelCollisions === "boolean"
+              ? incoming.avoidLabelCollisions
+              : typeof prevLayout.avoidLabelCollisions === "boolean"
+                ? prevLayout.avoidLabelCollisions
+                : true,
+          reorderFields:
+            typeof incoming.reorderFields === "boolean"
+              ? incoming.reorderFields
+              : typeof prevLayout.reorderFields === "boolean"
+                ? prevLayout.reorderFields
+                : false,
+          freezeTop: sanitizeFieldList(
+            incoming.freezeTop,
+            Array.isArray(prevLayout.freezeTop) ? prevLayout.freezeTop : ["id"],
+          ),
+          freezeBottom: sanitizeFieldList(
+            incoming.freezeBottom,
+            Array.isArray(prevLayout.freezeBottom)
+              ? prevLayout.freezeBottom
+              : ["created_at", "updated_at"],
+          ),
+        };
+      }
+
+      const updated = await store.updateUserPreferences(req.user.id, nextPrefs);
+      res.json({
+        preferences: updated?.preferences || nextPrefs,
+        user: sanitizeUser(updated),
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.post("/api/auth/change-password", requireAuth, async (req, res, next) => {
     try {
       const currentPassword =

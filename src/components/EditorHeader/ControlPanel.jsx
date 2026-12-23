@@ -14,9 +14,14 @@ import {
 import { Link, useMatch, useParams } from "react-router-dom";
 import icon from "../../assets/icon_dark_64.png";
 import {
+  Button,
+  Checkbox,
   Divider,
   Dropdown,
   InputNumber,
+  Popover,
+  Select,
+  TagInput,
   Tooltip,
   Spin,
   Tag,
@@ -24,6 +29,7 @@ import {
   Popconfirm,
   Typography,
 } from "@douyinfe/semi-ui";
+import { useAuth } from "../../context/AuthContext";
 import { toPng, toJpeg, toSvg } from "html-to-image";
 import {
   jsonToMySQL,
@@ -144,6 +150,8 @@ export default function ControlPanel({
   const { selectedElement, setSelectedElement } = useSelect();
   const { transform, setTransform } = useTransform();
   const { t, i18n } = useTranslation();
+  const { autoLayoutPrefs, updateAutoLayoutPrefs } = useAuth();
+  const [layoutPopoverVisible, setLayoutPopoverVisible] = useState(false);
   const { version, gistId, setGistId } = useContext(IdContext);
   const isTemplate = useMatch("/editor/templates/:id");
   const navigate = useNavigateWithParams();
@@ -1717,7 +1725,7 @@ export default function ControlPanel({
     "mod+shift+l",
     () => {
       if (onAutoLayout && !layout.readOnly && !isAutoLayingOut) {
-        onAutoLayout("SMART_2D");
+        onAutoLayout(autoLayoutPrefs);
       }
     },
     { preventDefault: true },
@@ -1898,10 +1906,13 @@ export default function ControlPanel({
           </Tooltip>
           <Divider layout="vertical" margin="8px" />
           <div className="flex items-center">
-            <Tooltip content="Auto layout — Smart 2D Clusters (Ctrl+Shift+L)" position="bottom">
+            <Tooltip
+              content="Auto layout (Ctrl+Shift+L)"
+              position="bottom"
+            >
               <button
                 className="py-1 px-2 hover-2 rounded-sm flex items-center disabled:opacity-50"
-                onClick={() => onAutoLayout?.("SMART_2D")}
+                onClick={() => onAutoLayout?.(autoLayoutPrefs)}
                 disabled={
                   layout.readOnly || isAutoLayingOut || tables.length < 2
                 }
@@ -1910,37 +1921,124 @@ export default function ControlPanel({
                 <i className="fa-solid fa-diagram-project text-base" />
               </button>
             </Tooltip>
-            <Dropdown
+            <Popover
               position="top"
               trigger="click"
-              render={
-                <Dropdown.Menu>
-                  <Dropdown.Item
-                    disabled={
-                      layout.readOnly || isAutoLayingOut || tables.length < 2
+              visible={layoutPopoverVisible}
+              onVisibleChange={setLayoutPopoverVisible}
+              content={
+                <div
+                  className="popover-theme w-[320px] p-4 space-y-3"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="text-sm font-semibold">
+                    Настройки авторасстановки
+                  </div>
+                  <div>
+                    <div className="text-xs text-zinc-500 mb-1">Режим</div>
+                    <Select
+                      size="small"
+                      value={autoLayoutPrefs.mode}
+                      style={{ width: "100%" }}
+                      onChange={(mode) => updateAutoLayoutPrefs({ mode })}
+                      optionList={[
+                        {
+                          value: "SMART_2D",
+                          label: "Smart 2D Clusters (рекомендуется)",
+                        },
+                        {
+                          value: "RIGHT",
+                          label: "Иерархия: Слева → Направо",
+                        },
+                        {
+                          value: "DOWN",
+                          label: "Иерархия: Сверху → Вниз",
+                        },
+                      ]}
+                    />
+                  </div>
+                  <Divider margin="6px" />
+                  <Checkbox
+                    checked={autoLayoutPrefs.avoidLabelCollisions}
+                    onChange={(e) =>
+                      updateAutoLayoutPrefs({
+                        avoidLabelCollisions: e.target.checked,
+                      })
                     }
-                    onClick={() => onAutoLayout?.("SMART_2D")}
                   >
-                    Smart 2D Clusters (Recommended)
-                  </Dropdown.Item>
-                  <Dropdown.Divider />
-                  <Dropdown.Item
-                    disabled={
-                      layout.readOnly || isAutoLayingOut || tables.length < 2
+                    <div className="leading-snug">
+                      <div className="text-xs font-medium">
+                        Учитывать подписи связей
+                      </div>
+                      <div className="text-[11px] text-zinc-500">
+                        Расширяет коридоры между таблицами под названия FK
+                      </div>
+                    </div>
+                  </Checkbox>
+                  <Checkbox
+                    checked={autoLayoutPrefs.reorderFields}
+                    onChange={(e) =>
+                      updateAutoLayoutPrefs({
+                        reorderFields: e.target.checked,
+                      })
                     }
-                    onClick={() => onAutoLayout?.("RIGHT")}
                   >
-                    Hierarchical: Left → Right
-                  </Dropdown.Item>
-                  <Dropdown.Item
-                    disabled={
-                      layout.readOnly || isAutoLayingOut || tables.length < 2
-                    }
-                    onClick={() => onAutoLayout?.("DOWN")}
-                  >
-                    Hierarchical: Top → Bottom
-                  </Dropdown.Item>
-                </Dropdown.Menu>
+                    <div className="leading-snug">
+                      <div className="text-xs font-medium">
+                        Оптимизировать порядок полей
+                      </div>
+                      <div className="text-[11px] text-zinc-500">
+                        Меняет местами FK-колонки для минимума пересечений
+                      </div>
+                    </div>
+                  </Checkbox>
+                  {autoLayoutPrefs.reorderFields && (
+                    <div className="space-y-2.5 pt-1 pl-1 border-l-2 border-zinc-200 dark:border-zinc-700 ml-1">
+                      <div>
+                        <div className="text-[11px] font-medium mb-1">
+                          Закрепить сверху
+                        </div>
+                        <TagInput
+                          size="small"
+                          placeholder="Enter чтобы добавить (id...)"
+                          value={autoLayoutPrefs.freezeTop}
+                          onChange={(freezeTop) =>
+                            updateAutoLayoutPrefs({ freezeTop })
+                          }
+                        />
+                      </div>
+                      <div>
+                        <div className="text-[11px] font-medium mb-1">
+                          Закрепить снизу
+                        </div>
+                        <TagInput
+                          size="small"
+                          placeholder="created_at, updated_at..."
+                          value={autoLayoutPrefs.freezeBottom}
+                          onChange={(freezeBottom) =>
+                            updateAutoLayoutPrefs({ freezeBottom })
+                          }
+                        />
+                      </div>
+                    </div>
+                  )}
+                  <div className="flex justify-end pt-1">
+                    <Button
+                      size="small"
+                      type="primary"
+                      theme="solid"
+                      disabled={
+                        layout.readOnly || isAutoLayingOut || tables.length < 2
+                      }
+                      onClick={() => {
+                        setLayoutPopoverVisible(false);
+                        onAutoLayout?.(autoLayoutPrefs);
+                      }}
+                    >
+                      Расставить
+                    </Button>
+                  </div>
+                </div>
               }
             >
               <button
@@ -1952,7 +2050,7 @@ export default function ControlPanel({
               >
                 <IconCaretdown size="small" />
               </button>
-            </Dropdown>
+            </Popover>
           </div>
           <Divider layout="vertical" margin="8px" />
           <Tooltip content={t("save")} position="bottom">
