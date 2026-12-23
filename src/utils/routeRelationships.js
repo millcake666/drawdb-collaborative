@@ -1,0 +1,596 @@
+import { tableFieldHeight, tableHeaderHeight } from "../data/constants";
+import {
+  getCommentHeight,
+  getFieldOffsetY,
+  getRelationshipFields,
+  getTableHeight,
+  getVisibleFieldIndex,
+  getVisibleFields,
+} from "./utils";
+
+const OBSTACLE_PAD = 12;
+const LANE_STEP = 14;
+const CORNER_RADIUS = 10;
+const CARDINALITY_OFFSET = 26;
+
+function buildTableRect(table, relationships, tableWidth, showComments) {
+  const height = getTableHeight(table, tableWidth, showComments, relationships);
+  return {
+    id: String(table.id),
+    x: table.x,
+    y: table.y,
+    width: tableWidth,
+    height,
+    right: table.x + tableWidth,
+    bottom: table.y + height,
+    cx: table.x + tableWidth / 2,
+    cy: table.y + height / 2,
+  };
+}
+
+function getAnchorY(table, visibleFields, fieldId, relationships, tableWidth, showComments) {
+  const idx = getVisibleFieldIndex(table, fieldId, relationships);
+  const safeIdx = idx >= 0 ? idx : 0;
+  return (
+    table.y +
+    getFieldOffsetY(visibleFields, safeIdx, tableWidth, showComments) +
+    tableHeaderHeight +
+    getCommentHeight(table.comment, tableWidth, showComments) +
+    tableFieldHeight / 2
+  );
+}
+
+function segmentHitsRect(x1, y1, x2, y2, rect, pad = OBSTACLE_PAD) {
+  const left = rect.x - pad;
+  const right = rect.right + pad;
+  const top = rect.y - pad;
+  const bottom = rect.bottom + pad;
+
+  if (Math.abs(y1 - y2) < 0.5) {
+    const minX = Math.min(x1, x2);
+    const maxX = Math.max(x1, x2);
+    return y1 > top && y1 < bottom && maxX > left && minX < right;
+  }
+  if (Math.abs(x1 - x2) < 0.5) {
+    const minY = Math.min(y1, y2);
+    const maxY = Math.max(y1, y2);
+    return x1 > left && x1 < right && maxY > top && minY < bottom;
+  }
+  return false;
+}
+
+function polylineHitsObstacles(points, obstacles, pad = OBSTACLE_PAD) {
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    if (Math.abs(a.x - b.x) < 0.5 && Math.abs(a.y - b.y) < 0.5) continue;
+    for (const rect of obstacles) {
+      if (segmentHitsRect(a.x, a.y, b.x, b.y, rect, pad)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function polylineLength(points) {
+  let len = 0;
+  for (let i = 0; i < points.length - 1; i++) {
+    len += Math.abs(points[i + 1].x - points[i].x) + Math.abs(points[i + 1].y - points[i].y);
+  }
+  return len;
+}
+
+function simplifyPoints(rawPoints) {
+  const points = [];
+  for (const p of rawPoints) {
+    const last = points[points.length - 1];
+    if (last && Math.abs(last.x - p.x) < 0.5 && Math.abs(last.y - p.y) < 0.5) {
+      continue;
+    }
+    points.push({ x: p.x, y: p.y });
+    while (points.length >= 3) {
+      const a = points[points.length - 3];
+      const b = points[points.length - 2];
+      const c = points[points.length - 1];
+      const sameX = Math.abs(a.x - b.x) < 0.5 && Math.abs(b.x - c.x) < 0.5;
+      const sameY = Math.abs(a.y - b.y) < 0.5 && Math.abs(b.y - c.y) < 0.5;
+      if (sameX || sameY) {
+        points.splice(points.length - 2, 1);
+      } else {
+        break;
+      }
+    }
+  }
+  return points;
+}
+
+export function pointsToRoundedSvgPath(rawPoints, radius = CORNER_RADIUS) {
+  const points = simplifyPoints(rawPoints);
+  if (points.length < 2) return "";
+  if (points.length === 2) {
+    return `M ${points[0].x} ${points[0].y} L ${points[1].x} ${points[1].y}`;
+  }
+
+  let d = `M ${points[0].x} ${points[0].y}`;
+  for (let i = 1; i < points.length - 1; i++) {
+    const prev = points[i - 1];
+    const curr = points[i];
+    const next = points[i + 1];
+
+    const dx1 = curr.x - prev.x;
+    const dy1 = curr.y - prev.y;
+    const len1 = Math.hypot(dx1, dy1);
+    const dx2 = next.x - curr.x;
+    const dy2 = next.y - curr.y;
+    const len2 = Math.hypot(dx2, dy2);
+
+    const r = Math.min(radius, len1 / 2, len2 / 2);
+    if (r < 1) {
+      d += ` L ${curr.x} ${curr.y}`;
+      continue;
+    }
+
+    const startX = curr.x - (dx1 / len1) * r;
+    const startY = curr.y - (dy1 / len1) * r;
+    const endX = curr.x + (dx2 / len2) * r;
+    const endY = curr.y + (dy2 / len2) * r;
+
+    d += ` L ${startX} ${startY} Q ${curr.x} ${curr.y} ${endX} ${endY}`;
+  }
+  const last = points[points.length - 1];
+  d += ` L ${last.x} ${last.y}`;
+  return d;
+}
+
+function pointAlongPolyline(points, distanceFromStart) {
+  let remaining = distanceFromStart;
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    if (len < 0.001) continue;
+    if (remaining <= len) {
+      const t = remaining / len;
+      return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+    }
+    remaining -= len;
+  }
+  return points[points.length - 1];
+}
+
+function longestSegmentMidpoint(points) {
+  let bestLen = -1;
+  let best = points[0];
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    if (len > bestLen) {
+      bestLen = len;
+      best = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    }
+  }
+  return best;
+}
+
+function computeCandidateYCorridors(obstacles, allRects, y1, y2, laneOffset) {
+  const candidates = new Set();
+  if (obstacles.length === 0) return [y1];
+
+  const minTop = Math.min(...obstacles.map((r) => r.y));
+  const maxBottom = Math.max(...obstacles.map((r) => r.bottom));
+
+  // Above and below the obstructing cluster
+  candidates.add(minTop - 32 - laneOffset);
+  candidates.add(maxBottom + 32 + laneOffset);
+
+  // Horizontal gaps between vertical intervals of all tables
+  const sortedByY = [...allRects].sort((a, b) => a.y - b.y);
+  for (let i = 0; i < sortedByY.length; i++) {
+    const bottom = sortedByY[i].bottom;
+    let nearestNextTop = Infinity;
+    for (let j = 0; j < sortedByY.length; j++) {
+      if (sortedByY[j].y > bottom + 24 && sortedByY[j].y < nearestNextTop) {
+        nearestNextTop = sortedByY[j].y;
+      }
+    }
+    if (Number.isFinite(nearestNextTop)) {
+      const gapMid = (bottom + nearestNextTop) / 2;
+      candidates.add(gapMid);
+    }
+    candidates.add(sortedByY[i].y - 28 - laneOffset * 0.5);
+    candidates.add(bottom + 28 + laneOffset * 0.5);
+  }
+
+  return [...candidates].sort((a, b) => {
+    const distA = Math.abs(a - y1) + Math.abs(a - y2);
+    const distB = Math.abs(b - y1) + Math.abs(b - y2);
+    return distA - distB;
+  });
+}
+
+function computeCandidateXCorridors(allRects, x1, x2) {
+  const minX = Math.min(x1, x2);
+  const maxX = Math.max(x1, x2);
+  const candidates = new Set([(x1 + x2) / 2]);
+
+  for (const r of allRects) {
+    const left = r.x - 24;
+    const right = r.right + 24;
+    if (left >= minX && left <= maxX) candidates.add(left);
+    if (right >= minX && right <= maxX) candidates.add(right);
+  }
+
+  // Midpoints between table columns
+  const sortedByX = [...allRects].sort((a, b) => a.x - b.x);
+  for (let i = 0; i < sortedByX.length; i++) {
+    const right = sortedByX[i].right;
+    let nextLeft = Infinity;
+    for (const r of sortedByX) {
+      if (r.x > right + 28 && r.x < nextLeft) nextLeft = r.x;
+    }
+    if (Number.isFinite(nextLeft)) {
+      const mid = (right + nextLeft) / 2;
+      if (mid >= minX && mid <= maxX) candidates.add(mid);
+    }
+  }
+
+  return [...candidates].sort(
+    (a, b) => Math.abs(a - (x1 + x2) / 2) - Math.abs(b - (x1 + x2) / 2),
+  );
+}
+
+/**
+ * Globally routes all single-column relationships around table bounding boxes,
+ * spreading parallel edges into non-overlapping lanes and handling self-loops cleanly.
+ */
+export function routeRelationships({
+  tables = [],
+  relationships = [],
+  tableWidth = 220,
+  showComments = false,
+} = {}) {
+  const result = new Map();
+  const visibleTables = tables.filter((t) => !t.hidden);
+  const tableByKey = new Map();
+  const rectByKey = new Map();
+  const visibleFieldsByKey = new Map();
+
+  for (const table of visibleTables) {
+    const key = String(table.id);
+    tableByKey.set(key, table);
+    rectByKey.set(key, buildTableRect(table, relationships, tableWidth, showComments));
+    visibleFieldsByKey.set(key, getVisibleFields(table, relationships));
+  }
+
+  const allRects = [...rectByKey.values()];
+
+  // Collect metadata & bucket parallel edges so lanes spread cleanly
+  const items = [];
+  const corridorBuckets = new Map();
+  const selfLoopCount = new Map();
+
+  for (const rel of relationships) {
+    const pairs = getRelationshipFields(rel);
+    if (pairs.length > 1) continue; // Composite FKs handled by calcCompositePath
+
+    const sKey = String(rel.startTableId);
+    const eKey = String(rel.endTableId);
+    const sTable = tableByKey.get(sKey);
+    const eTable = tableByKey.get(eKey);
+    if (!sTable || !eTable) continue;
+
+    const sRect = rectByKey.get(sKey);
+    const eRect = rectByKey.get(eKey);
+    const y1 = getAnchorY(
+      sTable,
+      visibleFieldsByKey.get(sKey),
+      rel.startFieldId,
+      relationships,
+      tableWidth,
+      showComments,
+    );
+    const y2 = getAnchorY(
+      eTable,
+      visibleFieldsByKey.get(eKey),
+      rel.endFieldId,
+      relationships,
+      tableWidth,
+      showComments,
+    );
+
+    if (sKey === eKey) {
+      const idx = selfLoopCount.get(sKey) ?? 0;
+      selfLoopCount.set(sKey, idx + 1);
+      items.push({ rel, sKey, eKey, sRect, eRect, y1, y2, mode: "self", selfIdx: idx });
+      continue;
+    }
+
+    let mode = "right_to_left";
+    let bucketKey = "";
+    if (sRect.right + 28 <= eRect.x) {
+      mode = "lr";
+      bucketKey = `lr:${Math.round(sRect.right / 40)}:${Math.round(eRect.x / 40)}`;
+    } else if (eRect.right + 28 <= sRect.x) {
+      mode = "rl";
+      bucketKey = `rl:${Math.round(eRect.right / 40)}:${Math.round(sRect.x / 40)}`;
+    } else {
+      mode = "stacked";
+      bucketKey = `st:${Math.round(Math.max(sRect.right, eRect.right) / 40)}`;
+    }
+
+    const item = { rel, sKey, eKey, sRect, eRect, y1, y2, mode, bucketKey, laneIndex: 0, laneCount: 1 };
+    items.push(item);
+
+    if (!corridorBuckets.has(bucketKey)) corridorBuckets.set(bucketKey, []);
+    corridorBuckets.get(bucketKey).push(item);
+  }
+
+  // Assign centered lane indices ordered by average Y to reduce crossings
+  for (const bucket of corridorBuckets.values()) {
+    bucket.sort((a, b) => a.y1 + a.y2 - (b.y1 + b.y2));
+    for (let i = 0; i < bucket.length; i++) {
+      bucket[i].laneIndex = i;
+      bucket[i].laneCount = bucket.length;
+    }
+  }
+
+  // Track used bypass corridor offsets so stacked bypasses don't collide
+  const usedCorridorCounts = new Map();
+
+  for (const item of items) {
+    const { rel, sKey, eKey, sRect, eRect, y1, y2, mode } = item;
+    let rawPoints;
+
+    if (mode === "self") {
+      const loopX = sRect.right + 32 + item.selfIdx * 22;
+      const safeY2 = Math.abs(y1 - y2) < 12 ? y1 + 26 : y2;
+      rawPoints = [
+        { x: sRect.right, y: y1 },
+        { x: loopX, y: y1 },
+        { x: loopX, y: safeY2 },
+        { x: sRect.right, y: safeY2 },
+      ];
+    } else {
+      const obstacles = allRects.filter((r) => r.id !== sKey && r.id !== eKey);
+      const centeredLane = item.laneIndex - (item.laneCount - 1) / 2;
+      const laneOffset = centeredLane * LANE_STEP;
+      const positiveLane = item.laneIndex * LANE_STEP;
+
+      let sx, ex, dir1, dir2;
+      if (mode === "lr") {
+        sx = sRect.right;
+        ex = eRect.x;
+        dir1 = 1;
+        dir2 = -1;
+      } else if (mode === "rl") {
+        sx = sRect.x;
+        ex = eRect.right;
+        dir1 = -1;
+        dir2 = 1;
+      } else {
+        // Vertically stacked / overlapping horizontally: try right channel, left channel, then clear vertical corridors outside blocking tables
+        const rightChannelX = Math.max(sRect.right, eRect.right) + 32 + positiveLane;
+        const leftChannelX = Math.min(sRect.x, eRect.x) - 32 - positiveLane;
+        const outerRightX = Math.max(...allRects.map((r) => r.right)) + 36 + positiveLane;
+        const outerLeftX = Math.min(...allRects.map((r) => r.x)) - 36 - positiveLane;
+
+        const stackedCandidates = [
+          [
+            { x: sRect.right, y: y1 },
+            { x: rightChannelX, y: y1 },
+            { x: rightChannelX, y: y2 },
+            { x: eRect.right, y: y2 },
+          ],
+          [
+            { x: sRect.x, y: y1 },
+            { x: leftChannelX, y: y1 },
+            { x: leftChannelX, y: y2 },
+            { x: eRect.x, y: y2 },
+          ],
+        ];
+
+        // Add clear vertical gap corridors between/outside tables
+        for (const cx of [outerRightX, outerLeftX]) {
+          const isRight = cx >= Math.max(sRect.right, eRect.right);
+          const sxSide = isRight ? sRect.right : sRect.x;
+          const exSide = isRight ? eRect.right : eRect.x;
+          stackedCandidates.push([
+            { x: sxSide, y: y1 },
+            { x: cx, y: y1 },
+            { x: cx, y: y2 },
+            { x: exSide, y: y2 },
+          ]);
+        }
+
+        const clear = stackedCandidates.find(
+          (cand) => !polylineHitsObstacles(cand, obstacles, OBSTACLE_PAD - 2),
+        );
+        if (clear) {
+          rawPoints = clear;
+        } else {
+          // 5-segment escape via clear horizontal corridor around adjacent obstructing table
+          const sRight = sRect.right;
+          const eRight = eRect.right;
+          const stubX1 = sRight + 24;
+          const stubX2 = eRight + 24;
+          const yCandidates = computeCandidateYCorridors(
+            obstacles,
+            allRects,
+            y1,
+            y2,
+            positiveLane,
+          );
+          let bestEscape = null;
+          let bestLen = Infinity;
+          for (const cy of yCandidates) {
+            const cand = [
+              { x: sRight, y: y1 },
+              { x: stubX1, y: y1 },
+              { x: stubX1, y: cy },
+              { x: outerRightX, y: cy },
+              { x: outerRightX, y: y2 },
+              { x: eRight, y: y2 },
+            ];
+            if (!polylineHitsObstacles(cand, obstacles, OBSTACLE_PAD - 2)) {
+              const len = polylineLength(cand);
+              if (len < bestLen) {
+                bestLen = len;
+                bestEscape = cand;
+              }
+            }
+          }
+          // Try left-side escape too if shorter or right failed
+          for (const cy of yCandidates) {
+            const cand = [
+              { x: sRect.x, y: y1 },
+              { x: sRect.x - 24, y: y1 },
+              { x: sRect.x - 24, y: cy },
+              { x: outerLeftX, y: cy },
+              { x: outerLeftX, y: y2 },
+              { x: eRect.x, y: y2 },
+            ];
+            if (!polylineHitsObstacles(cand, obstacles, OBSTACLE_PAD - 2)) {
+              const len = polylineLength(cand);
+              if (len < bestLen) {
+                bestLen = len;
+                bestEscape = cand;
+              }
+            }
+          }
+          rawPoints = bestEscape || stackedCandidates[0];
+        }
+      }
+
+      if (!rawPoints) {
+        const directMid = (sx + ex) / 2 + laneOffset;
+        const clampedMid =
+          dir1 === 1
+            ? Math.max(sx + 18, Math.min(ex - 18, directMid))
+            : Math.min(sx - 18, Math.max(ex + 18, directMid));
+
+        // 1. Direct horizontal line when fields align closely and nothing blocks
+        if (Math.abs(y1 - y2) <= 2) {
+          const straight = [
+            { x: sx, y: y1 },
+            { x: ex, y: y2 },
+          ];
+          if (!polylineHitsObstacles(straight, obstacles)) {
+            rawPoints = straight;
+          }
+        }
+
+        // 2. Clean 3-segment Z-route through midpoint lane
+        if (!rawPoints) {
+          const zRoute = [
+            { x: sx, y: y1 },
+            { x: clampedMid, y: y1 },
+            { x: clampedMid, y: y2 },
+            { x: ex, y: y2 },
+          ];
+          if (!polylineHitsObstacles(zRoute, obstacles)) {
+            rawPoints = zRoute;
+          }
+        }
+
+        // 3. Try shifting vertical spine X to a clear gap between tables
+        if (!rawPoints) {
+          const xCandidates = computeCandidateXCorridors(allRects, sx, ex);
+          for (const cx of xCandidates) {
+            const shiftedX = cx + laneOffset * 0.6;
+            const okBounds =
+              dir1 === 1
+                ? shiftedX > sx + 12 && shiftedX < ex - 12
+                : shiftedX < sx - 12 && shiftedX > ex + 12;
+            if (!okBounds) continue;
+            const cand = [
+              { x: sx, y: y1 },
+              { x: shiftedX, y: y1 },
+              { x: shiftedX, y: y2 },
+              { x: ex, y: y2 },
+            ];
+            if (!polylineHitsObstacles(cand, obstacles)) {
+              rawPoints = cand;
+              break;
+            }
+          }
+        }
+
+        // 4. 5-segment bypass around intermediate obstructing tables using horizontal corridors
+        if (!rawPoints) {
+          const stubX1 = sx + dir1 * (24 + Math.min(28, positiveLane * 0.6));
+          const stubX2 = ex + dir2 * (24 + Math.min(28, positiveLane * 0.6));
+          const yCandidates = computeCandidateYCorridors(
+            obstacles,
+            allRects,
+            y1,
+            y2,
+            positiveLane,
+          );
+
+          let bestRoute = null;
+          let bestLen = Infinity;
+          for (const baseCy of yCandidates) {
+            const bucket = Math.round(baseCy / 20);
+            const usedCount = usedCorridorCounts.get(bucket) ?? 0;
+            const cy = baseCy + (usedCount % 2 === 0 ? 1 : -1) * Math.ceil(usedCount / 2) * 10;
+            const cand = [
+              { x: sx, y: y1 },
+              { x: stubX1, y: y1 },
+              { x: stubX1, y: cy },
+              { x: stubX2, y: cy },
+              { x: stubX2, y: y2 },
+              { x: ex, y: y2 },
+            ];
+            if (!polylineHitsObstacles(cand, obstacles, OBSTACLE_PAD - 2)) {
+              const len = polylineLength(cand);
+              if (len < bestLen) {
+                bestLen = len;
+                bestRoute = { points: cand, bucket };
+              }
+            }
+          }
+
+          if (bestRoute) {
+            usedCorridorCounts.set(
+              bestRoute.bucket,
+              (usedCorridorCounts.get(bestRoute.bucket) ?? 0) + 1,
+            );
+            rawPoints = bestRoute.points;
+          } else {
+            // Safe outer fallback above or below the whole diagram
+            const minAllY = Math.min(...allRects.map((r) => r.y));
+            const fallbackY = minAllY - 40 - positiveLane;
+            rawPoints = [
+              { x: sx, y: y1 },
+              { x: stubX1, y: y1 },
+              { x: stubX1, y: fallbackY },
+              { x: stubX2, y: fallbackY },
+              { x: stubX2, y: y2 },
+              { x: ex, y: y2 },
+            ];
+          }
+        }
+      }
+    }
+
+    const simplified = simplifyPoints(rawPoints);
+    const totalLen = polylineLength(simplified);
+    const offset = Math.min(CARDINALITY_OFFSET, Math.max(12, totalLen * 0.2));
+    const startCardinality = pointAlongPolyline(simplified, offset);
+    const endCardinality = pointAlongPolyline(simplified, Math.max(0, totalLen - offset));
+    const labelPoint = longestSegmentMidpoint(simplified);
+    const path = pointsToRoundedSvgPath(simplified, CORNER_RADIUS);
+
+    result.set(rel.id, {
+      path,
+      points: simplified,
+      labelPoint,
+      startCardinality,
+      endCardinality,
+    });
+  }
+
+  return result;
+}

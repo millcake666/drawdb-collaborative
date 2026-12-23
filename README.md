@@ -81,4 +81,4 @@ Test SSO accounts in the imported realm:
 }
 ```
 
-Available MCP tools: `list_workspaces`, `list_diagrams`, `get_diagram`, `get_diagram_summary`, `create_diagram`, `update_diagram_document`, `upsert_table`, `delete_table`, `add_relationship`, `delete_relationship`, `export_diagram_sql`, `delete_diagram`.
+Available MCP tools: `list_workspaces`, `list_diagrams`, `get_diagram`, `get_diagram_summary`, `create_diagram`, `update_diagram_document`, `upsert_table`, `delete_table`, `add_relationship`, `delete_relationship`, `auto_layout_diagram`, `export_diagram_sql`, `delete_diagram`.

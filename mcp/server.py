@@ -606,6 +606,175 @@ async def export_diagram_sql(ctx: Context, diagram_id: str) -> str:
     return "\n\n".join(statements)
 
 
+def _compute_layered_layout(
+    document: dict[str, Any],
+    direction: str = "RIGHT",
+    table_width: float = 220.0,
+) -> tuple[list[dict[str, Any]], int]:
+    """Compute non-overlapping layered coordinates with barycenter crossing reduction."""
+    tables = list(document.get("tables") or [])
+    if len(tables) <= 1:
+        return tables, 0
+
+    refs = _get_references(document)
+    table_by_id: dict[str, dict[str, Any]] = {str(t.get("id")): t for t in tables}
+    parents: dict[str, set[str]] = {k: set() for k in table_by_id}
+    children: dict[str, set[str]] = {k: set() for k in table_by_id}
+    degree: dict[str, int] = {k: 0 for k in table_by_id}
+
+    for r in refs:
+        child_k = str(r.get("startTableId"))
+        parent_k = str(r.get("endTableId"))
+        if child_k == parent_k or child_k not in table_by_id or parent_k not in table_by_id:
+            continue
+        if parent_k not in parents[child_k]:
+            parents[child_k].add(parent_k)
+            children[parent_k].add(child_k)
+            degree[child_k] += 1
+            degree[parent_k] += 1
+
+    connected = [k for k, d in degree.items() if d > 0]
+    isolated = [k for k, d in degree.items() if d == 0]
+
+    def table_height(key: str) -> float:
+        return 57.0 + len(table_by_id[key].get("fields") or []) * 37.0
+
+    # Cycle-safe topological layering (parents placed before children)
+    in_deg = {k: len(parents[k]) for k in connected}
+    layer_of: dict[str, int] = {k: 0 for k in connected}
+    queue = [k for k, d in in_deg.items() if d == 0]
+    visited: set[str] = set()
+
+    while len(visited) < len(connected):
+        if not queue:
+            unvisited = [k for k in connected if k not in visited]
+            pick = min(unvisited, key=lambda k: in_deg[k])
+            queue.append(pick)
+        curr = queue.pop(0)
+        if curr in visited:
+            continue
+        visited.add(curr)
+        next_layer = layer_of[curr] + 1
+        for ck in children[curr]:
+            if ck in visited:
+                continue
+            if next_layer > layer_of[ck]:
+                layer_of[ck] = next_layer
+            in_deg[ck] -= 1
+            if in_deg[ck] <= 0:
+                queue.append(ck)
+
+    layers: dict[int, list[str]] = {}
+    for k in connected:
+        layers.setdefault(layer_of[k], []).append(k)
+    sorted_layer_ids = sorted(layers.keys())
+
+    # 4 barycenter sweeps to reduce edge crossings
+    for _ in range(4):
+        for i in range(1, len(sorted_layer_ids)):
+            prev_keys = layers[sorted_layer_ids[i - 1]]
+            prev_pos = {k: idx for idx, k in enumerate(prev_keys)}
+            curr_keys = layers[sorted_layer_ids[i]]
+
+            def barycenter_up(k: str) -> tuple[float, str]:
+                ps = [prev_pos[p] for p in parents[k] if p in prev_pos]
+                return (sum(ps) / len(ps) if ps else 1e9, table_by_id[k].get("name", ""))
+
+            curr_keys.sort(key=barycenter_up)
+
+        for i in range(len(sorted_layer_ids) - 2, -1, -1):
+            next_keys = layers[sorted_layer_ids[i + 1]]
+            next_pos = {k: idx for idx, k in enumerate(next_keys)}
+            curr_keys = layers[sorted_layer_ids[i]]
+
+            def barycenter_down(k: str) -> tuple[float, str]:
+                cs = [next_pos[c] for c in children[k] if c in next_pos]
+                return (sum(cs) / len(cs) if cs else 1e9, table_by_id[k].get("name", ""))
+
+            curr_keys.sort(key=barycenter_down)
+
+    positions: dict[str, tuple[float, float]] = {}
+    padding = 48.0
+    is_down = str(direction).upper() == "DOWN"
+    max_y = padding
+
+    if is_down:
+        cursor_y = padding
+        for lid in sorted_layer_ids:
+            keys = layers[lid]
+            cursor_x = padding
+            layer_max_h = 0.0
+            for k in keys:
+                h = table_height(k)
+                positions[k] = (round(cursor_x), round(cursor_y))
+                cursor_x += table_width + 80.0
+                layer_max_h = max(layer_max_h, h)
+            cursor_y += layer_max_h + 110.0
+        max_y = cursor_y
+    else:
+        for idx, lid in enumerate(sorted_layer_ids):
+            x = padding + idx * (table_width + 130.0)
+            y = padding
+            for k in layers[lid]:
+                positions[k] = (round(x), round(y))
+                y += table_height(k) + 64.0
+            max_y = max(max_y, y)
+
+    if isolated:
+        cols = max(1, min(5, int(len(isolated) ** 0.5 + 0.999)))
+        start_y = max_y + 60.0 if connected else padding
+        col_y = [start_y] * cols
+        for k in sorted(isolated, key=lambda key: table_by_id[key].get("name", "").lower()):
+            best_col = min(range(cols), key=lambda c: col_y[c])
+            positions[k] = (round(padding + best_col * (table_width + 80.0)), round(col_y[best_col]))
+            col_y[best_col] += table_height(k) + 48.0
+
+    updated_tables = []
+    for t in tables:
+        key = str(t.get("id"))
+        if key in positions and not t.get("locked"):
+            nx, ny = positions[key]
+            updated_tables.append({**t, "x": nx, "y": ny})
+        else:
+            updated_tables.append(t)
+
+    return updated_tables, len(positions)
+
+
+@mcp.tool()
+async def auto_layout_diagram(
+    ctx: Context,
+    diagram_id: str,
+    direction: str = "RIGHT",
+) -> dict[str, Any]:
+    """Arrange tables into clean non-overlapping layers and broadcast the new layout live."""
+    diagram = await _api_request(ctx, "GET", f"/api/diagrams/{diagram_id}")
+    doc = dict(diagram.get("document") or _empty_document())
+    if len(doc.get("tables") or []) <= 1:
+        return {"arranged": 0, "diagramId": diagram["id"], "version": diagram["version"]}
+
+    norm_dir = "DOWN" if str(direction).upper() == "DOWN" else "RIGHT"
+    arranged_tables, count = _compute_layered_layout(doc, direction=norm_dir)
+    doc["tables"] = arranged_tables
+
+    updated = await _api_request(
+        ctx,
+        "PUT",
+        f"/api/diagrams/{diagram_id}",
+        json={
+            "name": diagram["name"],
+            "document": doc,
+            "baseVersion": diagram["version"],
+        },
+    )
+    return {
+        "arranged": count,
+        "direction": norm_dir,
+        "diagramId": updated["id"],
+        "version": updated["version"],
+    }
+
+
 @mcp.tool()
 async def delete_diagram(ctx: Context, diagram_id: str) -> dict[str, Any]:
     """Delete a diagram permanently."""

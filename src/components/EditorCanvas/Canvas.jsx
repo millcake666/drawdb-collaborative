@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Slot } from "../../context/ExtensionsContext";
 import {
   Action,
@@ -32,6 +32,7 @@ import { useTranslation } from "react-i18next";
 import { useEventListener } from "usehooks-ts";
 import { areFieldsCompatible, getTableHeight } from "../../utils/utils";
 import { getRectFromEndpoints, isInsideRect } from "../../utils/rect";
+import { routeRelationships } from "../../utils/routeRelationships";
 import { State, noteWidth } from "../../data/constants";
 import { nanoid } from "nanoid";
 
@@ -52,6 +53,17 @@ export default function Canvas() {
   const { notes, updateNote } = useNotes();
   const { layout } = useLayout();
   const { settings } = useSettings();
+
+  const routedRelationships = useMemo(
+    () =>
+      routeRelationships({
+        tables,
+        relationships,
+        tableWidth: settings.tableWidth,
+        showComments: settings.showComments,
+      }),
+    [tables, relationships, settings.tableWidth, settings.showComments],
+  );
   const { setUndoStack, setRedoStack } = useUndoRedo();
   const { transform, setTransform } = useTransform();
   const {
@@ -843,7 +855,11 @@ export default function Canvas() {
             />
           ))}
           {relationships.map((e) => (
-            <Relationship key={e.id} data={e} />
+            <Relationship
+              key={e.id}
+              data={e}
+              routed={routedRelationships.get(e.id)}
+            />
           ))}
           {tables.map((table) => (
             <Table

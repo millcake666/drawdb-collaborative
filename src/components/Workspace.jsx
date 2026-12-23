@@ -6,9 +6,13 @@ import Canvas from "./EditorCanvas/Canvas";
 import CollaborationCursors from "./CollaborationCursors";
 import { CanvasContextProvider } from "../context/CanvasContext";
 import SidePanel from "./EditorSidePanel/SidePanel";
-import { DB, State } from "../data/constants";
+import { DB, ObjectType, State } from "../data/constants";
 import { db } from "../data/db";
 import { diagramApi } from "../api/diagrams";
+import {
+  computeAutoLayout,
+  getTablesBoundingBox,
+} from "../utils/autoLayout";
 import {
   useLayout,
   useSettings,
@@ -24,7 +28,7 @@ import {
   useCollab,
 } from "../hooks";
 import FloatingControls from "./FloatingControls";
-import { Button, Modal, Tag } from "@douyinfe/semi-ui";
+import { Button, Modal, Spin, Tag, Toast } from "@douyinfe/semi-ui";
 import { IconAlertTriangle } from "@douyinfe/semi-icons";
 import { useTranslation } from "react-i18next";
 import { databases } from "../data/databases";
@@ -51,6 +55,7 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
   const [showSelectDbModal, setShowSelectDbModal] = useState(false);
   const [showRestoreModal, setShowRestoreModal] = useState(false);
   const [selectedDb, setSelectedDb] = useState("");
+  const [isAutoLayingOut, setIsAutoLayingOut] = useState(false);
   const [loadError, setLoadError] = useState(null);
   const [searchParams] = useSearchParams();
   const requestedWorkspaceId = searchParams.get("workspaceId") || undefined;
@@ -83,6 +88,10 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
     connectionState,
     participants,
     versionRef,
+    acquireTableLocks,
+    releaseTableLocks,
+    isTableLockedByOther,
+    tableLocks,
   } = useCollab();
   const { t, i18n } = useTranslation();
   const { id: routeDiagramId } = useParams();
@@ -398,6 +407,152 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
     );
   }
 
+  const fitTablesToViewport = useCallback(
+    (targetTables, targetRelationships = relationships) => {
+      const canvasEl = document.getElementById("canvas");
+      if (!canvasEl) return;
+      const rect = canvasEl.getBoundingClientRect();
+      const bbox = getTablesBoundingBox(
+        targetTables,
+        targetRelationships,
+        settings.tableWidth,
+        settings.showComments,
+      );
+      if (!bbox || bbox.width <= 0 || bbox.height <= 0) return;
+
+      const padding = 80;
+      const scaleX = rect.width / (bbox.width + padding);
+      const scaleY = rect.height / (bbox.height + padding);
+      const scale = Math.max(
+        0.2,
+        Math.min(1.2, Math.floor(Math.min(scaleX, scaleY) * 20) / 20),
+      );
+      setTransform((prev) => ({
+        ...prev,
+        zoom: scale,
+        pan: {
+          x: (bbox.minX + bbox.maxX) / 2,
+          y: (bbox.minY + bbox.maxY) / 2,
+        },
+      }));
+    },
+    [relationships, settings.tableWidth, settings.showComments, setTransform],
+  );
+
+  const handleAutoLayout = useCallback(
+    async (direction = "RIGHT") => {
+      if (layout.readOnly || isAutoLayingOut) return;
+      const movableTables = tables.filter((tbl) => !tbl.hidden && !tbl.locked);
+      if (movableTables.length < 2) {
+        Toast.info("Add at least 2 unlocked tables to auto-arrange.");
+        return;
+      }
+
+      const movableIds = movableTables.map((tbl) => tbl.id);
+      let locksAcquired = false;
+      setIsAutoLayingOut(true);
+
+      try {
+        if (connectionState === "connected") {
+          const conflicting = movableTables.find((tbl) =>
+            isTableLockedByOther(tbl.id),
+          );
+          if (conflicting) {
+            const owner = tableLocks[conflicting.id]?.displayName || "another user";
+            Toast.warning(
+              `Cannot auto-arrange while "${conflicting.name}" is being edited by ${owner}.`,
+            );
+            return;
+          }
+          const ok = await acquireTableLocks(movableIds);
+          if (!ok) {
+            Toast.warning(
+              "Could not acquire locks for all tables. Please try again in a moment.",
+            );
+            return;
+          }
+          locksAcquired = true;
+        }
+
+        const { positionsById, laidOutTables } = await computeAutoLayout({
+          tables,
+          relationships,
+          tableWidth: settings.tableWidth,
+          showComments: settings.showComments,
+          direction,
+          respectLocked: true,
+        });
+
+        setUndoStack((prev) => [
+          ...prev,
+          {
+            bulk: true,
+            elements: movableTables.map((tbl) => ({
+              type: ObjectType.TABLE,
+              id: tbl.id,
+              undo: { x: tbl.x, y: tbl.y },
+              redo: positionsById.get(tbl.id) ?? { x: tbl.x, y: tbl.y },
+            })),
+            message: "Auto layout",
+          },
+        ]);
+        setRedoStack([]);
+        setTables(laidOutTables);
+        fitTablesToViewport(laidOutTables, relationships);
+
+        if (isDiagram && loadedDiagramId && loadedDiagramId !== "blank") {
+          if (connectionState === "connected") {
+            const nextDoc = {
+              ...buildDocument(),
+              tables: laidOutTables,
+            };
+            await sendSnapshot(title, nextDoc);
+            setSaveState(State.SAVED);
+            setLastSaved(new Date().toLocaleString());
+          } else {
+            setSaveState(State.SAVING);
+          }
+        }
+        Toast.success(
+          direction === "DOWN"
+            ? "Tables arranged (Top → Bottom)"
+            : "Tables arranged (Left → Right)",
+        );
+      } catch (error) {
+        console.error("auto-layout failed:", error);
+        Toast.error("Failed to arrange tables.");
+      } finally {
+        if (locksAcquired) {
+          releaseTableLocks(movableIds);
+        }
+        setIsAutoLayingOut(false);
+      }
+    },
+    [
+      layout.readOnly,
+      isAutoLayingOut,
+      tables,
+      relationships,
+      connectionState,
+      isTableLockedByOther,
+      tableLocks,
+      acquireTableLocks,
+      releaseTableLocks,
+      settings.tableWidth,
+      settings.showComments,
+      setUndoStack,
+      setRedoStack,
+      setTables,
+      fitTablesToViewport,
+      isDiagram,
+      loadedDiagramId,
+      buildDocument,
+      sendSnapshot,
+      title,
+      setSaveState,
+    ],
+  );
+
   return (
     <div className="h-full flex flex-col overflow-hidden theme">
       <IdContext.Provider value={{ gistId, setGistId, version, setVersion }}>
@@ -406,6 +561,8 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
           setTitle={setTitle}
           lastSaved={lastSaved}
           toolbarContainer={toolbarContainer}
+          onAutoLayout={handleAutoLayout}
+          isAutoLayingOut={isAutoLayingOut}
         />
       </IdContext.Provider>
       <div
@@ -431,6 +588,13 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
             <Canvas saveState={saveState} setSaveState={setSaveState} />
             <CollaborationCursors />
           </CanvasContextProvider>
+          {isAutoLayingOut && (
+            <div className="absolute inset-0 z-50 flex items-center justify-center bg-white/60 dark:bg-zinc-950/60 backdrop-blur-[1px] cursor-wait">
+              <div className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-6 py-4 shadow-lg">
+                <Spin size="large" tip="Arranging tables..." />
+              </div>
+            </div>
+          )}
           <Slot name="canvas-overlay" />
           {isDiagram && loadedDiagramId && (
             <div className="pointer-events-none absolute right-3 top-3 z-40 flex items-center gap-2 rounded-full border border-zinc-200 bg-white/90 px-3 py-1.5 text-xs text-zinc-800 shadow-sm dark:border-zinc-700 dark:bg-zinc-900/90 dark:text-zinc-100">

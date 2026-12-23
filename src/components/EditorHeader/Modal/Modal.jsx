@@ -4,7 +4,7 @@ import { Parser } from "node-sql-parser";
 import { Parser as OracleParser } from "oracle-sql-parser";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { DB, MODAL, STATUS } from "../../../data/constants";
+import { DB, IMPORT_FROM, MODAL, STATUS } from "../../../data/constants";
 import { databases } from "../../../data/databases";
 import {
   useAreas,
@@ -20,6 +20,10 @@ import {
 import { isRtl } from "../../../i18n/utils/rtl";
 import { importSQL } from "../../../utils/importSQL";
 import { normalizeSQLForParser } from "../../../utils/importSQL/normalize";
+import {
+  computeAutoLayout,
+  getTablesBoundingBox,
+} from "../../../utils/autoLayout";
 import {
   getModalTitle,
   getModalWidth,
@@ -85,9 +89,55 @@ export default function Modal({
     if (modal === MODAL.SAVEAS) setSaveAsTitle(title);
   }, [modal, title]);
 
-  const overwriteDiagram = () => {
-    setTables(importData.tables);
-    setRelationships(importData.relationships);
+  const fitImportedTables = (targetTables, targetRelationships) => {
+    const canvasEl = document.getElementById("canvas");
+    if (!canvasEl) return;
+    const rect = canvasEl.getBoundingClientRect();
+    const bbox = getTablesBoundingBox(
+      targetTables,
+      targetRelationships,
+      settings.tableWidth,
+      settings.showComments,
+    );
+    if (!bbox || bbox.width <= 0 || bbox.height <= 0) return;
+    const padding = 80;
+    const scaleX = rect.width / (bbox.width + padding);
+    const scaleY = rect.height / (bbox.height + padding);
+    const scale = Math.max(
+      0.2,
+      Math.min(1.2, Math.floor(Math.min(scaleX, scaleY) * 20) / 20),
+    );
+    setTransform((prev) => ({
+      ...prev,
+      zoom: scale,
+      pan: {
+        x: (bbox.minX + bbox.maxX) / 2,
+        y: (bbox.minY + bbox.maxY) / 2,
+      },
+    }));
+  };
+
+  const overwriteDiagram = async () => {
+    let nextTables = importData.tables;
+    const nextRelationships = importData.relationships;
+    if (importFrom === IMPORT_FROM.DBML && nextTables?.length > 1) {
+      // DBML import: refine layout with ELK
+      try {
+        const { laidOutTables } = await computeAutoLayout({
+          tables: nextTables,
+          relationships: nextRelationships,
+          tableWidth: settings.tableWidth,
+          showComments: settings.showComments,
+          direction: "RIGHT",
+          respectLocked: false,
+        });
+        nextTables = laidOutTables;
+      } catch (err) {
+        console.warn("ELK layout fallback on DBML import:", err);
+      }
+    }
+    setTables(nextTables);
+    setRelationships(nextRelationships);
     setAreas(importData.subjectAreas ?? []);
     setNotes(importData.notes ?? []);
     if (importData.title) {
@@ -102,9 +152,10 @@ export default function Modal({
     if (importData.customTypes) {
       mergeCustomTypes(importData.customTypes);
     }
+    fitImportedTables(nextTables, nextRelationships);
   };
 
-  const parseSQLAndLoadDiagram = () => {
+  const parseSQLAndLoadDiagram = async () => {
     const targetDatabase = database === DB.GENERIC ? importDb : database;
 
     let ast = null;
@@ -140,16 +191,33 @@ export default function Modal({
         database,
       );
 
+      let layoutTables = diagramData.tables;
+      if (layoutTables.length > 1) {
+        try {
+          const { laidOutTables } = await computeAutoLayout({
+            tables: layoutTables,
+            relationships: diagramData.relationships,
+            tableWidth: settings.tableWidth,
+            showComments: settings.showComments,
+            direction: "RIGHT",
+            respectLocked: false,
+          });
+          layoutTables = laidOutTables;
+        } catch (err) {
+          console.warn("ELK layout fallback on SQL import:", err);
+        }
+      }
+
       if (importSource.overwrite) {
-        setTables(diagramData.tables);
+        setTables(layoutTables);
         setRelationships(diagramData.relationships);
         if (databases[database].hasTypes) setTypes(diagramData.types ?? []);
         if (databases[database].hasEnums) setEnums(diagramData.enums ?? []);
-        setTransform((prev) => ({ ...prev, pan: { x: 0, y: 0 } }));
         setNotes([]);
         setAreas([]);
+        fitImportedTables(layoutTables, diagramData.relationships);
       } else {
-        setTables((prev) => [...prev, ...diagramData.tables]);
+        setTables((prev) => [...prev, ...layoutTables]);
         setRelationships((prev) =>
           [...prev, ...diagramData.relationships].map((r, i) => ({
             ...r,
@@ -192,7 +260,7 @@ export default function Modal({
       case MODAL.IMPORT:
         if (error.type !== STATUS.ERROR) {
           setTransform((prev) => ({ ...prev, pan: { x: 0, y: 0 } }));
-          overwriteDiagram();
+          await overwriteDiagram();
           setImportData(null);
           setModal(MODAL.NONE);
           setUndoStack([]);
@@ -200,7 +268,7 @@ export default function Modal({
         }
         return;
       case MODAL.IMPORT_SRC:
-        parseSQLAndLoadDiagram();
+        await parseSQLAndLoadDiagram();
         return;
       case MODAL.OPEN:
         if (!selectedDiagramId) return;

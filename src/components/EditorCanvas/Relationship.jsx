@@ -13,7 +13,7 @@ import {
 
 const labelFontSize = 16;
 
-export default function Relationship({ data }) {
+export default function Relationship({ data, routed = null }) {
   const { settings } = useSettings();
   const { tables, relationships } = useDiagram();
   const { layout } = useLayout();
@@ -120,6 +120,14 @@ export default function Relationship({ data }) {
 
   const cardinalityOffset = 28;
 
+  const useRouted = !isComposite && Boolean(routed?.path);
+  const pathD = useMemo(() => {
+    if (composite) return composite.path;
+    if (useRouted) return routed.path;
+    if (!pathValues) return "";
+    return calcPath(pathValues, settings.tableWidth, 1, settings.showComments);
+  }, [composite, useRouted, routed, pathValues, settings.tableWidth, settings.showComments]);
+
   if (composite) {
     labelX = composite.labelPoint.x - (labelWidth ?? 0) / 2;
     labelY = composite.labelPoint.y + (labelHeight ?? 0) / 2;
@@ -127,6 +135,13 @@ export default function Relationship({ data }) {
     cardinalityStartY = composite.startCardinality.y;
     cardinalityEndX = composite.endCardinality.x;
     cardinalityEndY = composite.endCardinality.y;
+  } else if (useRouted) {
+    labelX = routed.labelPoint.x - (labelWidth ?? 0) / 2;
+    labelY = routed.labelPoint.y - 6;
+    cardinalityStartX = routed.startCardinality.x;
+    cardinalityStartY = routed.startCardinality.y;
+    cardinalityEndX = routed.endCardinality.x;
+    cardinalityEndY = routed.endCardinality.y;
   } else if (pathRef.current) {
     const pathLength = pathRef.current.getTotalLength();
 
@@ -174,16 +189,7 @@ export default function Relationship({ data }) {
       <g className="select-none group" onDoubleClick={edit}>
         {/* invisible wider path for better hover ux */}
         <path
-          d={
-            composite
-              ? composite.path
-              : calcPath(
-                  pathValues,
-                  settings.tableWidth,
-                  1,
-                  settings.showComments,
-                )
-          }
+          d={pathD}
           fill="none"
           stroke="transparent"
           strokeWidth={12}
@@ -191,16 +197,7 @@ export default function Relationship({ data }) {
         />
         <path
           ref={pathRef}
-          d={
-            composite
-              ? composite.path
-              : calcPath(
-                  pathValues,
-                  settings.tableWidth,
-                  1,
-                  settings.showComments,
-                )
-          }
+          d={pathD}
           className="relationship-path"
           fill="none"
           cursor="pointer"
@@ -218,7 +215,8 @@ export default function Relationship({ data }) {
             {data.name}
           </text>
         )}
-        {(composite || pathRef.current) && settings.showCardinality && (
+        {(composite || useRouted || pathRef.current) &&
+          settings.showCardinality && (
           <>
             <CardinalityLabel
               x={cardinalityStartX}

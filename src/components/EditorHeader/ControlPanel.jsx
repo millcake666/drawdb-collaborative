@@ -95,6 +95,8 @@ export default function ControlPanel({
   setTitle,
   lastSaved,
   toolbarContainer,
+  onAutoLayout,
+  isAutoLayingOut = false,
 }) {
   const { id: diagramId } = useParams();
 
@@ -1711,6 +1713,15 @@ export default function ControlPanel({
     preventDefault: true,
   });
   useHotkeys("mod+alt+w", fitWindow, { preventDefault: true });
+  useHotkeys(
+    "mod+shift+l",
+    () => {
+      if (onAutoLayout && !layout.readOnly && !isAutoLayingOut) {
+        onAutoLayout("RIGHT");
+      }
+    },
+    { preventDefault: true },
+  );
   useHotkeys("alt+e", toggleDBMLEditor, { preventDefault: true });
 
   return (
@@ -1885,6 +1896,55 @@ export default function ControlPanel({
               <IconAddNote />
             </button>
           </Tooltip>
+          <Divider layout="vertical" margin="8px" />
+          <div className="flex items-center">
+            <Tooltip content="Auto layout (Ctrl+Shift+L)" position="bottom">
+              <button
+                className="py-1 px-2 hover-2 rounded-sm flex items-center disabled:opacity-50"
+                onClick={() => onAutoLayout?.("RIGHT")}
+                disabled={
+                  layout.readOnly || isAutoLayingOut || tables.length < 2
+                }
+                aria-label="Auto layout"
+              >
+                <i className="fa-solid fa-diagram-project text-base" />
+              </button>
+            </Tooltip>
+            <Dropdown
+              position="top"
+              trigger="click"
+              render={
+                <Dropdown.Menu>
+                  <Dropdown.Item
+                    disabled={
+                      layout.readOnly || isAutoLayingOut || tables.length < 2
+                    }
+                    onClick={() => onAutoLayout?.("RIGHT")}
+                  >
+                    Auto layout: Left → Right
+                  </Dropdown.Item>
+                  <Dropdown.Item
+                    disabled={
+                      layout.readOnly || isAutoLayingOut || tables.length < 2
+                    }
+                    onClick={() => onAutoLayout?.("DOWN")}
+                  >
+                    Auto layout: Top → Bottom
+                  </Dropdown.Item>
+                </Dropdown.Menu>
+              }
+            >
+              <button
+                className="py-1 px-0.5 hover-2 rounded-sm flex items-center disabled:opacity-50"
+                disabled={
+                  layout.readOnly || isAutoLayingOut || tables.length < 2
+                }
+                aria-label="Auto layout options"
+              >
+                <IconCaretdown size="small" />
+              </button>
+            </Dropdown>
+          </div>
           <Divider layout="vertical" margin="8px" />
           <Tooltip content={t("save")} position="bottom">
             <button
