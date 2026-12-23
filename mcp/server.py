@@ -741,20 +741,193 @@ def _compute_layered_layout(
     return updated_tables, len(positions)
 
 
+def _table_prefix(name: str) -> str:
+    parts = [p for p in str(name or "").lower().split("_") if p]
+    if len(parts) < 2 or len(parts[0]) < 2:
+        return ""
+    return parts[0]
+
+
+def _compute_smart_2d_layout(
+    document: dict[str, Any],
+    table_width: float = 220.0,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Wide DrawSQL-style 2D clustered layout: isolates super-hubs, groups domains, packs widescreen."""
+    tables = list(document.get("tables") or [])
+    if len(tables) <= 1:
+        return tables, len(tables), 1
+
+    refs = _get_references(document)
+    table_by_id = {str(t.get("id")): t for t in tables}
+
+    def table_height(key: str) -> float:
+        return max(96.0, 57.0 + len(table_by_id[key].get("fields") or []) * 37.0)
+
+    in_deg: dict[str, int] = {k: 0 for k in table_by_id}
+    edges: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for r in refs:
+        c = str(r.get("startTableId"))
+        p = str(r.get("endTableId"))
+        if c == p or c not in table_by_id or p not in table_by_id:
+            continue
+        if (p, c) not in seen:
+            seen.add((p, c))
+            edges.append((p, c))
+            in_deg[p] += 1
+
+    connected_all = {u for p, c in edges for u in (p, c)}
+    threshold = max(12, int(len(connected_all) * 0.18))
+    hubs = {k for k, d in in_deg.items() if d >= threshold}
+
+    biz_edges = [(p, c) for p, c in edges if p not in hubs and c not in hubs]
+    biz_nodes = {u for p, c in biz_edges for u in (p, c)}
+    non_hub_keys = [k for k in table_by_id if k not in hubs]
+
+    # Build weighted affinity graph for connected non-hub tables
+    adj: dict[str, dict[str, float]] = {k: {} for k in non_hub_keys}
+    for p, c in biz_edges:
+        adj[p][c] = adj[p].get(c, 0.0) + 4.0
+        adj[c][p] = adj[c].get(p, 0.0) + 4.0
+
+    prefix_groups: dict[str, list[str]] = {}
+    for k in non_hub_keys:
+        pref = _table_prefix(table_by_id[k].get("name", ""))
+        if pref:
+            prefix_groups.setdefault(pref, []).append(k)
+
+    for grp in prefix_groups.values():
+        if 2 <= len(grp) <= 20:
+            cgrp = [k for k in grp if k in biz_nodes]
+            for i in range(len(cgrp)):
+                for j in range(i + 1, len(cgrp)):
+                    a, b = cgrp[i], cgrp[j]
+                    adj[a][b] = adj[a].get(b, 0.0) + 1.5
+                    adj[b][a] = adj[b].get(a, 0.0) + 1.5
+
+    # Weighted label propagation on connected tables
+    conn_sorted = sorted([k for k in non_hub_keys if k in biz_nodes], key=lambda k: table_by_id[k].get("name", "").lower())
+    labels = {k: k for k in conn_sorted}
+    for _ in range(15):
+        changed = False
+        for k in conn_sorted:
+            if not adj[k]:
+                continue
+            weights: dict[str, float] = {}
+            for nb, w in adj[k].items():
+                if nb in labels:
+                    weights[labels[nb]] = weights.get(labels[nb], 0.0) + w
+            if not weights:
+                continue
+            best_lbl, best_w = labels[k], weights.get(labels[k], 0.0)
+            for lbl, w in sorted(weights.items()):
+                if w > best_w + 1e-6:
+                    best_lbl, best_w = lbl, w
+            if best_lbl != labels[k]:
+                labels[k] = best_lbl
+                changed = True
+        if not changed:
+            break
+
+    raw_clusters: dict[str, list[str]] = {}
+    for k in conn_sorted:
+        raw_clusters.setdefault(labels[k], []).append(k)
+
+    clusters: list[tuple[str, list[str]]] = []
+    if hubs:
+        clusters.append(("hubs", sorted(hubs)))
+    for grp in sorted(raw_clusters.values(), key=len, reverse=True):
+        for i in range(0, len(grp), 16):
+            clusters.append(("domain", grp[i : i + 16]))
+
+    # Group isolated tables by prefix
+    iso_keys = sorted([k for k in non_hub_keys if k not in biz_nodes], key=lambda k: table_by_id[k].get("name", "").lower())
+    iso_pref: dict[str, list[str]] = {}
+    iso_single: list[str] = []
+    for k in iso_keys:
+        p = _table_prefix(table_by_id[k].get("name", ""))
+        if p:
+            iso_pref.setdefault(p, []).append(k)
+        else:
+            iso_single.append(k)
+    for grp in sorted(iso_pref.values(), key=len, reverse=True):
+        if len(grp) >= 2:
+            for i in range(0, len(grp), 12):
+                clusters.append(("isolated", grp[i : i + 12]))
+        else:
+            iso_single.extend(grp)
+    for i in range(0, len(iso_single), 12):
+        clusters.append(("isolated", iso_single[i : i + 12]))
+
+    # Layout each cluster into clean balanced 2D columns
+    laid_clusters: list[tuple[float, float, dict[str, tuple[float, float]]]] = []
+    for kind, keys in clusters:
+        n = len(keys)
+        col_gap = 110.0 if kind == "domain" else 72.0
+        row_gap = 52.0 if kind == "domain" else 48.0
+        cols = 1 if n == 1 else max(2, min(4, int((n * 1.4) ** 0.5 + 0.999)))
+        cols = min(cols, n)
+        col_y = [0.0] * cols
+        cpos: dict[str, tuple[float, float]] = {}
+        for k in keys:
+            best_c = min(range(cols), key=lambda c: col_y[c])
+            cpos[k] = (round(best_c * (table_width + col_gap)), round(col_y[best_c]))
+            col_y[best_c] += table_height(k) + row_gap
+        cw = cols * table_width + max(0, cols - 1) * col_gap
+        ch = max(col_y) - row_gap
+        laid_clusters.append((cw, max(0.0, ch), cpos))
+
+    cluster_gap = 150.0
+    padding = 64.0
+    total_area = sum((w + cluster_gap) * (h + cluster_gap) for w, h, _ in laid_clusters)
+    max_cw = max((w for w, _, _ in laid_clusters), default=0.0)
+    target_w = max(max_cw, (total_area * 1.65) ** 0.5)
+
+    positions: dict[str, tuple[float, float]] = {}
+    cur_x, cur_y, row_h = padding, padding, 0.0
+    for cw, ch, cpos in laid_clusters:
+        if cur_x > padding and cur_x + cw > target_w + padding:
+            cur_x = padding
+            cur_y += row_h + cluster_gap
+            row_h = 0.0
+        for k, (rx, ry) in cpos.items():
+            positions[k] = (round(cur_x + rx), round(cur_y + ry))
+        cur_x += cw + cluster_gap
+        row_h = max(row_h, ch)
+
+    updated_tables = []
+    for t in tables:
+        key = str(t.get("id"))
+        if key in positions and not t.get("locked"):
+            nx, ny = positions[key]
+            updated_tables.append({**t, "x": nx, "y": ny})
+        else:
+            updated_tables.append(t)
+
+    return updated_tables, len(positions), len(laid_clusters)
+
+
 @mcp.tool()
 async def auto_layout_diagram(
     ctx: Context,
     diagram_id: str,
-    direction: str = "RIGHT",
+    direction: str = "SMART_2D",
 ) -> dict[str, Any]:
-    """Arrange tables into clean non-overlapping layers and broadcast the new layout live."""
+    """Arrange tables cleanly (SMART_2D wide clusters default, or RIGHT / DOWN) and broadcast live."""
     diagram = await _api_request(ctx, "GET", f"/api/diagrams/{diagram_id}")
     doc = dict(diagram.get("document") or _empty_document())
     if len(doc.get("tables") or []) <= 1:
         return {"arranged": 0, "diagramId": diagram["id"], "version": diagram["version"]}
 
-    norm_dir = "DOWN" if str(direction).upper() == "DOWN" else "RIGHT"
-    arranged_tables, count = _compute_layered_layout(doc, direction=norm_dir)
+    mode = str(direction or "SMART_2D").upper()
+    if mode not in {"SMART_2D", "RIGHT", "DOWN"}:
+        mode = "SMART_2D"
+
+    if mode == "SMART_2D":
+        arranged_tables, count, cluster_count = _compute_smart_2d_layout(doc)
+    else:
+        arranged_tables, count = _compute_layered_layout(doc, direction=mode)
+        cluster_count = 1
     doc["tables"] = arranged_tables
 
     updated = await _api_request(
@@ -769,7 +942,8 @@ async def auto_layout_diagram(
     )
     return {
         "arranged": count,
-        "direction": norm_dir,
+        "mode": mode,
+        "clusters": cluster_count,
         "diagramId": updated["id"],
         "version": updated["version"],
     }

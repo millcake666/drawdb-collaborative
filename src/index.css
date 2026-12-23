@@ -117,6 +117,13 @@
   background-color: var(--semi-color-bg-2);
 }
 
+.diagram-lod-low .relationship-path {
+  stroke-width: 2;
+}
+.diagram-lod-low foreignObject .shadow-sm {
+  box-shadow: none !important;
+}
+
 .popover-theme {
   color: var(--semi-color-text-1);
   background-color: var(--semi-color-bg-3);

@@ -1717,7 +1717,7 @@ export default function ControlPanel({
     "mod+shift+l",
     () => {
       if (onAutoLayout && !layout.readOnly && !isAutoLayingOut) {
-        onAutoLayout("RIGHT");
+        onAutoLayout("SMART_2D");
       }
     },
     { preventDefault: true },
@@ -1898,10 +1898,10 @@ export default function ControlPanel({
           </Tooltip>
           <Divider layout="vertical" margin="8px" />
           <div className="flex items-center">
-            <Tooltip content="Auto layout (Ctrl+Shift+L)" position="bottom">
+            <Tooltip content="Auto layout — Smart 2D Clusters (Ctrl+Shift+L)" position="bottom">
               <button
                 className="py-1 px-2 hover-2 rounded-sm flex items-center disabled:opacity-50"
-                onClick={() => onAutoLayout?.("RIGHT")}
+                onClick={() => onAutoLayout?.("SMART_2D")}
                 disabled={
                   layout.readOnly || isAutoLayingOut || tables.length < 2
                 }
@@ -1919,9 +1919,18 @@ export default function ControlPanel({
                     disabled={
                       layout.readOnly || isAutoLayingOut || tables.length < 2
                     }
+                    onClick={() => onAutoLayout?.("SMART_2D")}
+                  >
+                    Smart 2D Clusters (Recommended)
+                  </Dropdown.Item>
+                  <Dropdown.Divider />
+                  <Dropdown.Item
+                    disabled={
+                      layout.readOnly || isAutoLayingOut || tables.length < 2
+                    }
                     onClick={() => onAutoLayout?.("RIGHT")}
                   >
-                    Auto layout: Left → Right
+                    Hierarchical: Left → Right
                   </Dropdown.Item>
                   <Dropdown.Item
                     disabled={
@@ -1929,7 +1938,7 @@ export default function ControlPanel({
                     }
                     onClick={() => onAutoLayout?.("DOWN")}
                   >
-                    Auto layout: Top → Bottom
+                    Hierarchical: Top → Bottom
                   </Dropdown.Item>
                 </Dropdown.Menu>
               }

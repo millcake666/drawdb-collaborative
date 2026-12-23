@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Slot } from "../../context/ExtensionsContext";
 import {
   Action,
@@ -9,6 +9,8 @@ import {
   gridSize,
   gridCircleRadius,
   minAreaSize,
+  State,
+  noteWidth,
 } from "../../data/constants";
 import { Toast } from "@douyinfe/semi-ui";
 import Table from "./Table";
@@ -33,18 +35,70 @@ import { useEventListener } from "usehooks-ts";
 import { areFieldsCompatible, getTableHeight } from "../../utils/utils";
 import { getRectFromEndpoints, isInsideRect } from "../../utils/rect";
 import { routeRelationships } from "../../utils/routeRelationships";
-import { State, noteWidth } from "../../data/constants";
 import { nanoid } from "nanoid";
+
+const DiagramScene = memo(function DiagramScene({
+  areas,
+  relationships,
+  tables,
+  notes,
+  routedRelationships,
+  setAreaResize,
+  setAreaInitDimensions,
+  setHoveredTable,
+  handleGripField,
+  setLinkingLine,
+  onElementPointerDown,
+}) {
+  return (
+    <>
+      {areas.map((a) => (
+        <Area
+          key={a.id}
+          data={a}
+          setResize={setAreaResize}
+          setInitDimensions={setAreaInitDimensions}
+          onPointerDown={() => onElementPointerDown(a, ObjectType.AREA)}
+        />
+      ))}
+      {relationships.map((e) => (
+        <Relationship
+          key={e.id}
+          data={e}
+          routed={routedRelationships.get(e.id)}
+        />
+      ))}
+      {tables.map((table) => (
+        <Table
+          key={table.id}
+          tableData={table}
+          setHoveredTable={setHoveredTable}
+          handleGripField={handleGripField}
+          setLinkingLine={setLinkingLine}
+          onPointerDown={() => onElementPointerDown(table, ObjectType.TABLE)}
+        />
+      ))}
+      <Slot name="svg-overlay" />
+      {notes.map((n) => (
+        <Note
+          key={n.id}
+          data={n}
+          onPointerDown={() => onElementPointerDown(n, ObjectType.NOTE)}
+        />
+      ))}
+    </>
+  );
+});
 
 export default function Canvas() {
   const { t } = useTranslation();
 
   const canvasRef = useRef(null);
-  const canvasContextValue = useCanvas();
   const {
     canvas: { viewBox },
+    coords,
     pointer,
-  } = canvasContextValue;
+  } = useCanvas();
 
   const { tables, updateTable, relationships, addRelationship, database } =
     useDiagram();
@@ -53,6 +107,21 @@ export default function Canvas() {
   const { notes, updateNote } = useNotes();
   const { layout } = useLayout();
   const { settings } = useSettings();
+  const { setUndoStack, setRedoStack } = useUndoRedo();
+  const { transform, setTransform } = useTransform();
+  const {
+    selectedElement,
+    setSelectedElement,
+    bulkSelectedElements,
+    setBulkSelectedElements,
+  } = useSelect();
+  const {
+    acquireTableLocks,
+    emitAwareness,
+    isTableLockedByOther,
+    releaseTableLocks,
+    tableLocks,
+  } = useCollab();
 
   const routedRelationships = useMemo(
     () =>
@@ -64,14 +133,7 @@ export default function Canvas() {
       }),
     [tables, relationships, settings.tableWidth, settings.showComments],
   );
-  const { setUndoStack, setRedoStack } = useUndoRedo();
-  const { transform, setTransform } = useTransform();
-  const {
-    selectedElement,
-    setSelectedElement,
-    bulkSelectedElements,
-    setBulkSelectedElements,
-  } = useSelect();
+
   const notDragging = {
     id: -1,
     type: ObjectType.NONE,
@@ -89,17 +151,101 @@ export default function Canvas() {
     endX: 0,
     endY: 0,
   });
-  const {
-    acquireTableLocks,
-    emitAwareness,
-    isTableLockedByOther,
-    releaseTableLocks,
-    tableLocks,
-  } = useCollab();
-  const lastLinkingRef = useRef(false);
-  const rightClickPanned = useRef(false);
+  const [hoveredTable, setHoveredTable] = useState({
+    tableId: null,
+    fieldId: null,
+  });
+  const [areaResize, setAreaResize] = useState({ id: -1, dir: "none" });
+  const [areaInitDimensions, setAreaInitDimensions] = useState({
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 0,
+  });
+  const [bulkSelectRect, setBulkSelectRect] = useState({
+    x1: 0,
+    y1: 0,
+    x2: 0,
+    y2: 0,
+    show: false,
+    ctrlKey: false,
+    metaKey: false,
+  });
+
+  // High-frequency interaction refs (never trigger React re-renders per pixel)
+  const transformRef = useRef(transform);
+  transformRef.current = transform;
+
+  const elementPointerDownRef = useRef(null);
   const pointerDownActiveRef = useRef(false);
   const dragLockIdsRef = useRef([]);
+  const lastLinkingRef = useRef(false);
+  const spacePressedRef = useRef(false);
+
+  const panRef = useRef({
+    active: false,
+    button: -1,
+    pointerId: null,
+    startClientX: 0,
+    startClientY: 0,
+    panStartX: 0,
+    panStartY: 0,
+    latestX: 0,
+    latestY: 0,
+    moved: false,
+  });
+  const panRafRef = useRef(null);
+
+  const wheelBatchRef = useRef({
+    raf: null,
+    dx: 0,
+    dy: 0,
+    zoomDelta: 0,
+    lastClientX: 0,
+    lastClientY: 0,
+  });
+
+  const onElementPointerDown = useCallback((element, type) => {
+    elementPointerDownRef.current = { element, type };
+  }, []);
+
+  useEffect(() => {
+    const isEditable = (target) => {
+      if (!target) return false;
+      const tag = target.tagName;
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target.isContentEditable
+      );
+    };
+
+    const onKeyDown = (e) => {
+      if (e.code === "Space" && !isEditable(e.target) && !spacePressedRef.current) {
+        spacePressedRef.current = true;
+        if (!panRef.current.active) pointer.setStyle("grab");
+      }
+    };
+    const onKeyUp = (e) => {
+      if (e.code === "Space") {
+        spacePressedRef.current = false;
+        if (!panRef.current.active) pointer.setStyle("default");
+      }
+    };
+    const onBlur = () => {
+      spacePressedRef.current = false;
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [pointer]);
 
   useEffect(() => {
     if (linking) {
@@ -124,56 +270,42 @@ export default function Canvas() {
     linkingLine.endY,
     emitAwareness,
   ]);
-  const [hoveredTable, setHoveredTable] = useState({
-    tableId: null,
-    fieldId: null,
-  });
-  const [panning, setPanning] = useState({
-    isPanning: false,
-    panStart: { x: 0, y: 0 },
-    cursorStart: { x: 0, y: 0 },
-  });
-  const [areaResize, setAreaResize] = useState({ id: -1, dir: "none" });
-  const [areaInitDimensions, setAreaInitDimensions] = useState({
-    x: 0,
-    y: 0,
-    width: 0,
-    height: 0,
-  });
-  const [bulkSelectRect, setBulkSelectRect] = useState({
-    x1: 0,
-    y1: 0,
-    x2: 0,
-    y2: 0,
-    show: false,
-    ctrlKey: false,
-    metaKey: false,
-  });
-  // this is used to store the element that is clicked on
-  // at the moment, and shouldn't be a part of the state
-  let elementPointerDown = null;
 
-  const isSameElement = (el1, el2) => {
-    return el1.id === el2.id && el1.type === el2.type;
+  const isSameElement = (el1, el2) =>
+    el1.id === el2.id && el1.type === el2.type;
+
+  const isDragging = () =>
+    dragging.type !== ObjectType.NONE && dragging.id !== -1;
+
+  const didDrag = () => {
+    if (!isDragging() || bulkSelectedElements.length === 0) return false;
+    const { currentCoords, initialCoords } = bulkSelectedElements[0];
+    return (
+      currentCoords.x !== initialCoords.x || currentCoords.y !== initialCoords.y
+    );
+  };
+
+  const didResize = (id) => {
+    const area = areas[id];
+    if (!area) return false;
+    return !(
+      area.x === areaInitDimensions.x &&
+      area.y === areaInitDimensions.y &&
+      area.width === areaInitDimensions.width &&
+      area.height === areaInitDimensions.height
+    );
   };
 
   const collectSelectedElements = () => {
     const rect = getRectFromEndpoints(bulkSelectRect);
     const elements = [];
-    const shouldAddElement = (elementRect, element) => {
-      // if ctrl key is pressed, only add the elements that are not already selected
-      // can theoretically be optimized later if the selected elements is
-      // a map from id to element (after the ids are made unique)
-      return (
-        isInsideRect(elementRect, rect) &&
-        ((!bulkSelectRect.ctrlKey && !bulkSelectRect.metaKey) ||
-          !bulkSelectedElements.some((el) => isSameElement(el, element)))
-      );
-    };
+    const shouldAddElement = (elementRect, element) =>
+      isInsideRect(elementRect, rect) &&
+      ((!bulkSelectRect.ctrlKey && !bulkSelectRect.metaKey) ||
+        !bulkSelectedElements.some((el) => isSameElement(el, element)));
 
     tables.forEach((table) => {
       if (table.locked) return;
-
       const element = {
         id: table.id,
         type: ObjectType.TABLE,
@@ -191,14 +323,11 @@ export default function Canvas() {
           relationships,
         ),
       };
-      if (shouldAddElement(tableRect, element)) {
-        elements.push(element);
-      }
+      if (shouldAddElement(tableRect, element)) elements.push(element);
     });
 
     areas.forEach((area) => {
       if (area.locked) return;
-
       const element = {
         id: area.id,
         type: ObjectType.AREA,
@@ -211,14 +340,11 @@ export default function Canvas() {
         width: area.width,
         height: area.height,
       };
-      if (shouldAddElement(areaRect, element)) {
-        elements.push(element);
-      }
+      if (shouldAddElement(areaRect, element)) elements.push(element);
     });
 
     notes.forEach((note) => {
       if (note.locked) return;
-
       const element = {
         id: note.id,
         type: ObjectType.NOTE,
@@ -231,9 +357,7 @@ export default function Canvas() {
         width: note.width ?? noteWidth,
         height: note.height,
       };
-      if (shouldAddElement(noteRect, element)) {
-        elements.push(element);
-      }
+      if (shouldAddElement(noteRect, element)) elements.push(element);
     });
 
     if (bulkSelectRect.ctrlKey || bulkSelectRect.metaKey) {
@@ -243,9 +367,8 @@ export default function Canvas() {
     }
   };
 
-  const handlePointerDownOnElement = (e, { element, type }) => {
+  const handlePointerDownOnElement = (e, { element, type }, diagramPos) => {
     if (selectedElement.open && !layout.sidebar) return;
-
     if (!e.isPrimary) return;
 
     if (!element.locked || !(e.ctrlKey || e.metaKey)) {
@@ -258,19 +381,12 @@ export default function Canvas() {
     }
 
     if (element.locked) {
-      if (!(e.ctrlKey || e.metaKey)) {
-        setBulkSelectedElements([]);
-      }
+      if (!(e.ctrlKey || e.metaKey)) setBulkSelectedElements([]);
       return;
     }
 
-    setBulkSelectRect((prev) => ({
-      ...prev,
-      show: false,
-    }));
+    setBulkSelectRect((prev) => ({ ...prev, show: false }));
 
-    // this is the object that will be added to the bulk selected elements
-    // if necessary
     const elementInBulk = {
       id: element.id,
       type,
@@ -304,15 +420,13 @@ export default function Canvas() {
       return;
     }
 
-    if (!isSelected) {
-      setBulkSelectedElements([elementInBulk]);
-    }
+    if (!isSelected) setBulkSelectedElements([elementInBulk]);
     setDragging({
       id: element.id,
       type,
       grabOffset: {
-        x: pointer.spaces.diagram.x - element.x,
-        y: pointer.spaces.diagram.y - element.y,
+        x: diagramPos.x - element.x,
+        y: diagramPos.y - element.y,
       },
     });
   };
@@ -327,53 +441,61 @@ export default function Canvas() {
     return { x, y };
   };
 
-  /**
-   * @param {PointerEvent} e
-   */
-  const handlePointerMove = (e) => {
-    if (selectedElement.open && !layout.sidebar) return;
+  const flushPan = useCallback(() => {
+    panRafRef.current = null;
+    if (!panRef.current.active) return;
+    const { latestX, latestY } = panRef.current;
+    setTransform((prev) => ({ ...prev, pan: { x: latestX, y: latestY } }));
+  }, [setTransform]);
 
+  const handlePointerMove = (e) => {
     if (!e.isPrimary) return;
 
-    if (panning.isPanning) {
-      setTransform((prev) => ({
-        ...prev,
-        pan: {
-          x:
-            panning.panStart.x +
-            (panning.cursorStart.x - pointer.spaces.screen.x) / transform.zoom,
-          y:
-            panning.panStart.y +
-            (panning.cursorStart.y - pointer.spaces.screen.y) / transform.zoom,
-        },
-      }));
+    // 1. Panning takes priority and bypasses React state until rAF flush
+    if (panRef.current.active) {
+      const p = panRef.current;
+      const zoom = transformRef.current.zoom;
+      const dx = (p.startClientX - e.clientX) / zoom;
+      const dy = (p.startClientY - e.clientY) / zoom;
+      if (Math.abs(e.clientX - p.startClientX) > 2 || Math.abs(e.clientY - p.startClientY) > 2) {
+        p.moved = true;
+      }
+      p.latestX = p.panStartX + dx;
+      p.latestY = p.panStartY + dy;
+      if (panRafRef.current === null) {
+        panRafRef.current = window.requestAnimationFrame(flushPan);
+      }
       return;
     }
 
+    if (selectedElement.open && !layout.sidebar) return;
     if (layout.readOnly) return;
 
+    const diagramPos = coords.getPointerFromEvent(e).diagram;
+
     if (linking) {
-      setLinkingLine({
-        ...linkingLine,
-        endX: pointer.spaces.diagram.x,
-        endY: pointer.spaces.diagram.y,
-      });
+      setLinkingLine((prev) => ({
+        ...prev,
+        endX: diagramPos.x,
+        endY: diagramPos.y,
+      }));
       return;
     }
 
     if (isDragging()) {
       const { x: mainElementFinalX, y: mainElementFinalY } =
         coordinatesAfterSnappingToGrid({
-          x: pointer.spaces.diagram.x - dragging.grabOffset.x,
-          y: pointer.spaces.diagram.y - dragging.grabOffset.y,
+          x: diagramPos.x - dragging.grabOffset.x,
+          y: diagramPos.y - dragging.grabOffset.y,
         });
 
-      const { currentCoords } = bulkSelectedElements.find((el) =>
+      const found = bulkSelectedElements.find((el) =>
         isSameElement(el, dragging),
       );
+      if (!found) return;
 
-      const deltaX = mainElementFinalX - currentCoords.x;
-      const deltaY = mainElementFinalY - currentCoords.y;
+      const deltaX = mainElementFinalX - found.currentCoords.x;
+      const deltaY = mainElementFinalY - found.currentCoords.y;
 
       const newBulkSelectedElements = [];
       bulkSelectedElements.forEach((el) => {
@@ -403,8 +525,7 @@ export default function Canvas() {
     if (areaResize.id !== -1) {
       if (areaResize.dir === "none") return;
       let newDims = { ...areaInitDimensions };
-      setPanning((old) => ({ ...old, isPanning: false }));
-      const { x, y } = coordinatesAfterSnappingToGrid(pointer.spaces.diagram);
+      const { x, y } = coordinatesAfterSnappingToGrid(diagramPos);
 
       switch (areaResize.dir) {
         case "br":
@@ -415,14 +536,12 @@ export default function Canvas() {
           newDims.x = x;
           newDims.y = y;
           newDims.width = areaInitDimensions.width - (x - areaInitDimensions.x);
-          newDims.height =
-            areaInitDimensions.height - (y - areaInitDimensions.y);
+          newDims.height = areaInitDimensions.height - (y - areaInitDimensions.y);
           break;
         case "tr":
           newDims.y = y;
           newDims.width = x - areaInitDimensions.x;
-          newDims.height =
-            areaInitDimensions.height - (y - areaInitDimensions.y);
+          newDims.height = areaInitDimensions.height - (y - areaInitDimensions.y);
           break;
         case "bl":
           newDims.x = x;
@@ -434,16 +553,14 @@ export default function Canvas() {
       if (newDims.width <= minAreaSize) {
         newDims.width = minAreaSize;
         if (areaResize.dir === "tl" || areaResize.dir === "bl") {
-          newDims.x =
-            areaInitDimensions.x + areaInitDimensions.width - minAreaSize;
+          newDims.x = areaInitDimensions.x + areaInitDimensions.width - minAreaSize;
         }
       }
 
       if (newDims.height <= minAreaSize) {
         newDims.height = minAreaSize;
         if (areaResize.dir === "tl" || areaResize.dir === "tr") {
-          newDims.y =
-            areaInitDimensions.y + areaInitDimensions.height - minAreaSize;
+          newDims.y = areaInitDimensions.y + areaInitDimensions.height - minAreaSize;
         }
       }
 
@@ -454,132 +571,150 @@ export default function Canvas() {
     if (bulkSelectRect.show) {
       setBulkSelectRect((prev) => ({
         ...prev,
-        x2: pointer.spaces.diagram.x,
-        y2: pointer.spaces.diagram.y,
+        x2: diagramPos.x,
+        y2: diagramPos.y,
       }));
     }
   };
 
-  /**
-   * @param {PointerEvent} e
-   */
   const handlePointerDown = async (e) => {
     if (!e.isPrimary) return;
-
-    // don't pan if the sidesheet for editing a table is open
-    if (
-      selectedElement.element === ObjectType.TABLE &&
-      selectedElement.open &&
-      !layout.sidebar
-    )
-      return;
-    pointerDownActiveRef.current = true;
 
     const isMouseLeftButton = e.button === 0;
     const isMouseMiddleButton = e.button === 1;
     const isMouseRightButton = e.button === 2;
 
-    if (isMouseLeftButton) {
-      const pointerDownElement = elementPointerDown;
-      setBulkSelectRect({
-        x1: pointer.spaces.diagram.x,
-        y1: pointer.spaces.diagram.y,
-        x2: pointer.spaces.diagram.x,
-        y2: pointer.spaces.diagram.y,
-        show: elementPointerDown === null || !elementPointerDown.element.locked,
-        ctrlKey: e.ctrlKey,
-        metaKey: e.metaKey,
-      });
-      if (pointerDownElement !== null) {
-        if (
-          pointerDownElement.type === ObjectType.TABLE &&
-          !pointerDownElement.element.locked
-        ) {
-          const clickedTableId = pointerDownElement.element.id;
-          if (isTableLockedByOther(clickedTableId)) {
-            const lock = tableLocks[clickedTableId];
-            Toast.warning(
-              t("collaboration_table_lock_denied", {
-                name: lock?.displayName ?? t("collaboration_participant"),
-              }),
-            );
-            handlePointerDownOnElement(e, {
+    // Right-click drag (ПКМ), Middle-click drag (СКМ), or Space + Left-click drag ALWAYS pans — even over tables
+    if (
+      isMouseMiddleButton ||
+      isMouseRightButton ||
+      (isMouseLeftButton && spacePressedRef.current)
+    ) {
+      e.preventDefault();
+      elementPointerDownRef.current = null;
+      canvasRef.current?.setPointerCapture?.(e.pointerId);
+      panRef.current = {
+        active: true,
+        button: e.button,
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        panStartX: transformRef.current.pan.x,
+        panStartY: transformRef.current.pan.y,
+        latestX: transformRef.current.pan.x,
+        latestY: transformRef.current.pan.y,
+        moved: false,
+      };
+      pointer.setStyle("grabbing");
+      return;
+    }
+
+    if (
+      selectedElement.element === ObjectType.TABLE &&
+      selectedElement.open &&
+      !layout.sidebar
+    ) {
+      return;
+    }
+
+    if (!isMouseLeftButton) return;
+
+    pointerDownActiveRef.current = true;
+    const diagramPos = coords.getPointerFromEvent(e).diagram;
+    const pointerDownElement = elementPointerDownRef.current;
+    elementPointerDownRef.current = null;
+
+    setBulkSelectRect({
+      x1: diagramPos.x,
+      y1: diagramPos.y,
+      x2: diagramPos.x,
+      y2: diagramPos.y,
+      show: pointerDownElement === null || !pointerDownElement.element.locked,
+      ctrlKey: e.ctrlKey,
+      metaKey: e.metaKey,
+    });
+
+    if (pointerDownElement !== null) {
+      if (
+        pointerDownElement.type === ObjectType.TABLE &&
+        !pointerDownElement.element.locked
+      ) {
+        const clickedTableId = pointerDownElement.element.id;
+        if (isTableLockedByOther(clickedTableId)) {
+          const lock = tableLocks[clickedTableId];
+          Toast.warning(
+            t("collaboration_table_lock_denied", {
+              name: lock?.displayName ?? t("collaboration_participant"),
+            }),
+          );
+          handlePointerDownOnElement(
+            e,
+            {
               ...pointerDownElement,
               element: { ...pointerDownElement.element, locked: true },
-            });
-            return;
-          }
-
-          const clickedTableIsSelected = bulkSelectedElements.some(
-            (item) =>
-              item.type === ObjectType.TABLE && item.id === clickedTableId,
+            },
+            diagramPos,
           );
-          const tableIds = clickedTableIsSelected
-            ? bulkSelectedElements
-                .filter((item) => item.type === ObjectType.TABLE)
-                .map((item) => item.id)
-            : [clickedTableId];
-          if (!(await acquireTableLocks(tableIds))) {
-            Toast.warning(t("collaboration_table_lock_unavailable"));
-            return;
-          }
-          if (!pointerDownActiveRef.current) {
-            releaseTableLocks(tableIds);
-            return;
-          }
-          dragLockIdsRef.current = tableIds;
+          return;
         }
-        handlePointerDownOnElement(e, pointerDownElement);
+
+        const clickedTableIsSelected = bulkSelectedElements.some(
+          (item) =>
+            item.type === ObjectType.TABLE && item.id === clickedTableId,
+        );
+        const tableIds = clickedTableIsSelected
+          ? bulkSelectedElements
+              .filter((item) => item.type === ObjectType.TABLE)
+              .map((item) => item.id)
+          : [clickedTableId];
+        if (!(await acquireTableLocks(tableIds))) {
+          Toast.warning(t("collaboration_table_lock_unavailable"));
+          return;
+        }
+        if (!pointerDownActiveRef.current) {
+          releaseTableLocks(tableIds);
+          return;
+        }
+        dragLockIdsRef.current = tableIds;
       }
-      pointer.setStyle("crosshair");
-    } else if (isMouseMiddleButton || isMouseRightButton) {
-      if (isMouseRightButton) rightClickPanned.current = false;
-      setPanning({
-        isPanning: true,
-        panStart: transform.pan,
-        // Diagram space depends on the current panning.
-        // Use screen space to avoid circular dependencies and undefined behavior.
-        cursorStart: pointer.spaces.screen,
-      });
-      pointer.setStyle("grabbing");
+      handlePointerDownOnElement(e, pointerDownElement, diagramPos);
     }
+    pointer.setStyle("crosshair");
   };
 
-  const isDragging = () => {
-    return dragging.type !== ObjectType.NONE && dragging.id !== -1;
-  };
-
-  const didDrag = () => {
-    if (!isDragging()) return false;
-    // checking any element is sufficient
-    const { currentCoords, initialCoords } = bulkSelectedElements[0];
-    return (
-      currentCoords.x !== initialCoords.x || currentCoords.y !== initialCoords.y
-    );
-  };
-
-  const didResize = (id) => {
-    return !(
-      areas[id].x === areaInitDimensions.x &&
-      areas[id].y === areaInitDimensions.y &&
-      areas[id].width === areaInitDimensions.width &&
-      areas[id].height === areaInitDimensions.height
-    );
-  };
-
-  const didPan = () =>
-    !(
-      transform.pan.x === panning.panStart.x &&
-      transform.pan.y === panning.panStart.y
-    );
-
-  /**
-   * @param {PointerEvent} e
-   */
   const handlePointerUp = (e) => {
     if (!e.isPrimary) return;
     pointerDownActiveRef.current = false;
+
+    if (panRef.current.active) {
+      if (panRafRef.current !== null) {
+        window.cancelAnimationFrame(panRafRef.current);
+        panRafRef.current = null;
+      }
+      const { moved, latestX, latestY, pointerId } = panRef.current;
+      panRef.current.active = false;
+      panRef.current.pointerId = null;
+      try {
+        if (pointerId !== null) {
+          canvasRef.current?.releasePointerCapture?.(pointerId);
+        }
+      } catch {
+        // Ignore if capture was already released
+      }
+      if (moved) {
+        setTransform((prev) => ({
+          ...prev,
+          pan: { x: latestX, y: latestY },
+        }));
+        setSaveState(State.SAVING);
+      }
+      pointer.setStyle(spacePressedRef.current ? "grab" : "default");
+      return;
+    }
+
     if (selectedElement.open && !layout.sidebar) return;
+
+    const diagramPos = coords.getPointerFromEvent(e).diagram;
 
     if (didDrag()) {
       setUndoStack((prev) => [
@@ -608,8 +743,8 @@ export default function Canvas() {
     if (bulkSelectRect.show) {
       setBulkSelectRect((prev) => ({
         ...prev,
-        x2: pointer.spaces.diagram.x,
-        y2: pointer.spaces.diagram.y,
+        x2: diagramPos.x,
+        y2: diagramPos.y,
         show: false,
       }));
       if (!isDragging()) {
@@ -623,12 +758,7 @@ export default function Canvas() {
       window.setTimeout(() => releaseTableLocks(tableIds), 2_000);
     }
 
-    if (panning.isPanning && didPan()) {
-      setSaveState(State.SAVING);
-      if (e.button === 2) rightClickPanned.current = true;
-    }
-    setPanning((old) => ({ ...old, isPanning: false }));
-    pointer.setStyle("default");
+    pointer.setStyle(spacePressedRef.current ? "grab" : "default");
 
     if (linking) handleLinking();
     setLinking(false);
@@ -657,36 +787,21 @@ export default function Canvas() {
       setRedoStack([]);
     }
     setAreaResize({ id: -1, dir: "none" });
-    setAreaInitDimensions({
-      x: 0,
-      y: 0,
-      width: 0,
-      height: 0,
-    });
+    setAreaInitDimensions({ x: 0, y: 0, width: 0, height: 0 });
   };
 
-  const handleGripField = () => {
-    setPanning((old) => ({ ...old, isPanning: false }));
-    setDragging(notDragging);
+  const handleGripField = useCallback(() => {
+    panRef.current.active = false;
+    setDragging({ id: -1, type: ObjectType.NONE, grabOffset: { x: 0, y: 0 } });
     setLinking(true);
-  };
+  }, []);
 
   const getCardinality = (startField, endField) => {
     const startIsUnique = startField.unique || startField.primary;
     const endIsUnique = endField.unique || endField.primary;
-
-    if (startIsUnique && endIsUnique) {
-      return Cardinality.ONE_TO_ONE;
-    }
-
-    if (startIsUnique && !endIsUnique) {
-      return Cardinality.ONE_TO_MANY;
-    }
-
-    if (!startIsUnique && endIsUnique) {
-      return Cardinality.MANY_TO_ONE;
-    }
-
+    if (startIsUnique && endIsUnique) return Cardinality.ONE_TO_ONE;
+    if (startIsUnique && !endIsUnique) return Cardinality.ONE_TO_MANY;
+    if (!startIsUnique && endIsUnique) return Cardinality.MANY_TO_ONE;
     return Cardinality.ONE_TO_ONE;
   };
 
@@ -740,51 +855,101 @@ export default function Canvas() {
     addRelationship(newRelationship);
   };
 
+  const flushWheel = useCallback(() => {
+    const batch = wheelBatchRef.current;
+    batch.raf = null;
+
+    const dx = batch.dx;
+    const dy = batch.dy;
+    const zoomDelta = batch.zoomDelta;
+    const clientX = batch.lastClientX;
+    const clientY = batch.lastClientY;
+
+    batch.dx = 0;
+    batch.dy = 0;
+    batch.zoomDelta = 0;
+
+    if (zoomDelta !== 0) {
+      const svgEl = canvasRef.current;
+      const bounds = svgEl?.getBoundingClientRect();
+      const clamped = Math.max(-240, Math.min(240, zoomDelta));
+      const factor = Math.exp(-clamped * 0.004);
+
+      setTransform((prev) => {
+        const nextZoom = Math.max(0.02, Math.min(5, prev.zoom * factor));
+        if (!bounds || bounds.width === 0 || bounds.height === 0) {
+          return { ...prev, zoom: nextZoom };
+        }
+        // Keep the diagram point under the cursor fixed during zoom
+        const sx = clientX - bounds.left;
+        const sy = clientY - bounds.top;
+        const offsetX = sx - bounds.width / 2;
+        const offsetY = sy - bounds.height / 2;
+        const worldX = prev.pan.x + offsetX / prev.zoom;
+        const worldY = prev.pan.y + offsetY / prev.zoom;
+        return {
+          zoom: nextZoom,
+          pan: {
+            x: worldX - offsetX / nextZoom,
+            y: worldY - offsetY / nextZoom,
+          },
+        };
+      });
+    } else if (dx !== 0 || dy !== 0) {
+      setTransform((prev) => ({
+        ...prev,
+        pan: {
+          x: prev.pan.x + dx / prev.zoom,
+          y: prev.pan.y + dy / prev.zoom,
+        },
+      }));
+    }
+  }, [setTransform]);
+
   useEventListener(
     "wheel",
     (e) => {
       e.preventDefault();
+      const batch = wheelBatchRef.current;
+
+      // Normalize wheel delta across pixel/line/page modes
+      const scale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+      const deltaX = e.deltaX * scale;
+      const deltaY = e.deltaY * scale;
 
       if (e.ctrlKey || e.metaKey) {
-        const eagernessFactor = 0.05;
-        setTransform((prev) => ({
-          pan: {
-            x:
-              prev.pan.x -
-              (pointer.spaces.diagram.x - prev.pan.x) *
-                eagernessFactor *
-                Math.sign(e.deltaY),
-            y:
-              prev.pan.y -
-              (pointer.spaces.diagram.y - prev.pan.y) *
-                eagernessFactor *
-                Math.sign(e.deltaY),
-          },
-          zoom: e.deltaY <= 0 ? prev.zoom * 1.05 : prev.zoom / 1.05,
-        }));
+        // Mac pinch-to-zoom AND Ctrl/Cmd + Mouse Wheel
+        batch.zoomDelta += deltaY;
+        batch.lastClientX = e.clientX;
+        batch.lastClientY = e.clientY;
       } else if (e.shiftKey) {
-        const horizontalDelta =
-          Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-        setTransform((prev) => ({
-          ...prev,
-          pan: {
-            ...prev.pan,
-            x: prev.pan.x + horizontalDelta / prev.zoom,
-          },
-        }));
+        // Shift + Mouse Wheel = horizontal scroll
+        batch.dx += Math.abs(deltaX) > Math.abs(deltaY) ? deltaX : deltaY;
       } else {
-        setTransform((prev) => ({
-          ...prev,
-          pan: {
-            ...prev.pan,
-            y: prev.pan.y + e.deltaY / prev.zoom,
-          },
-        }));
+        // Trackpad 2D swipe (horizontal + vertical) AND regular mouse wheel vertical scroll
+        batch.dx += deltaX;
+        batch.dy += deltaY;
+      }
+
+      if (batch.raf === null) {
+        batch.raf = window.requestAnimationFrame(flushWheel);
       }
     },
     canvasRef,
     { passive: false },
   );
+
+  useEffect(() => {
+    return () => {
+      if (panRafRef.current !== null) window.cancelAnimationFrame(panRafRef.current);
+      if (wheelBatchRef.current.raf !== null)
+        window.cancelAnimationFrame(wheelBatchRef.current.raf);
+    };
+  }, []);
+
+  const debugPointer = settings.showDebugCoordinates
+    ? pointer.getPointer()
+    : null;
 
   return (
     <div className="grow h-full touch-none" id="canvas">
@@ -801,13 +966,11 @@ export default function Canvas() {
           onPointerMove={handlePointerMove}
           onPointerDown={handlePointerDown}
           onPointerUp={handlePointerUp}
-          onContextMenu={(e) => {
-            if (rightClickPanned.current) {
-              e.preventDefault();
-              rightClickPanned.current = false;
-            }
-          }}
-          className="absolute w-full h-full touch-none"
+          onPointerCancel={handlePointerUp}
+          onContextMenu={(e) => e.preventDefault()}
+          className={`absolute w-full h-full touch-none ${
+            transform.zoom < 0.28 ? "diagram-lod-low" : ""
+          }`}
           viewBox={`${viewBox.left} ${viewBox.top} ${viewBox.width} ${viewBox.height}`}
         >
           {settings.showGrid && (
@@ -820,7 +983,6 @@ export default function Canvas() {
                   width={gridSize}
                   height={gridSize}
                   patternUnits="userSpaceOnUse"
-                  patternContentUnits="userSpaceOnUse"
                 >
                   <circle
                     cx={gridCircleRadius}
@@ -840,42 +1002,19 @@ export default function Canvas() {
               />
             </>
           )}
-          {areas.map((a) => (
-            <Area
-              key={a.id}
-              data={a}
-              setResize={setAreaResize}
-              setInitDimensions={setAreaInitDimensions}
-              onPointerDown={() => {
-                elementPointerDown = {
-                  element: a,
-                  type: ObjectType.AREA,
-                };
-              }}
-            />
-          ))}
-          {relationships.map((e) => (
-            <Relationship
-              key={e.id}
-              data={e}
-              routed={routedRelationships.get(e.id)}
-            />
-          ))}
-          {tables.map((table) => (
-            <Table
-              key={table.id}
-              tableData={table}
-              setHoveredTable={setHoveredTable}
-              handleGripField={handleGripField}
-              setLinkingLine={setLinkingLine}
-              onPointerDown={() => {
-                elementPointerDown = {
-                  element: table,
-                  type: ObjectType.TABLE,
-                };
-              }}
-            />
-          ))}
+          <DiagramScene
+            areas={areas}
+            relationships={relationships}
+            tables={tables}
+            notes={notes}
+            routedRelationships={routedRelationships}
+            setAreaResize={setAreaResize}
+            setAreaInitDimensions={setAreaInitDimensions}
+            setHoveredTable={setHoveredTable}
+            handleGripField={handleGripField}
+            setLinkingLine={setLinkingLine}
+            onElementPointerDown={onElementPointerDown}
+          />
           {linking && (
             <path
               d={`M ${linkingLine.startX} ${linkingLine.startY} L ${linkingLine.endX} ${linkingLine.endY}`}
@@ -884,19 +1023,6 @@ export default function Canvas() {
               className="pointer-events-none touch-none"
             />
           )}
-          <Slot name="svg-overlay" />
-          {notes.map((n) => (
-            <Note
-              key={n.id}
-              data={n}
-              onPointerDown={() => {
-                elementPointerDown = {
-                  element: n,
-                  type: ObjectType.NOTE,
-                };
-              }}
-            />
-          ))}
           {bulkSelectRect.show && (
             <rect
               {...getRectFromEndpoints(bulkSelectRect)}
@@ -908,7 +1034,7 @@ export default function Canvas() {
           )}
         </svg>
       </div>
-      {settings.showDebugCoordinates && (
+      {settings.showDebugCoordinates && debugPointer && (
         <div className="fixed flex flex-col flex-wrap gap-6 bg-[rgba(var(--semi-grey-1),var(--tw-bg-opacity))]/40 border border-color bottom-4 right-4 p-4 rounded-xl backdrop-blur-xs pointer-events-none select-none">
           <table className="table-auto grow">
             <thead>
@@ -966,13 +1092,13 @@ export default function Canvas() {
             <tbody>
               <tr>
                 <td>{t("coordinate_space_screen")}</td>
-                <td>{pointer.spaces.screen.x.toFixed(2)}</td>
-                <td>{pointer.spaces.screen.y.toFixed(2)}</td>
+                <td>{debugPointer.screen.x.toFixed(2)}</td>
+                <td>{debugPointer.screen.y.toFixed(2)}</td>
               </tr>
               <tr>
                 <td>{t("coordinate_space_diagram")}</td>
-                <td>{pointer.spaces.diagram.x.toFixed(2)}</td>
-                <td>{pointer.spaces.diagram.y.toFixed(2)}</td>
+                <td>{debugPointer.diagram.x.toFixed(2)}</td>
+                <td>{debugPointer.diagram.y.toFixed(2)}</td>
               </tr>
             </tbody>
           </table>

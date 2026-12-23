@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import {
   Action,
   Tab,
@@ -50,7 +50,7 @@ import {
   getRelationshipFields,
 } from "../../utils/utils";
 
-export default function Table({
+function Table({
   tableData,
   onPointerDown,
   setHoveredTable,
@@ -287,14 +287,14 @@ export default function Table({
         y={tableData.y}
         width={settings.tableWidth}
         height={height}
-        className={`group drop-shadow-lg rounded-md ${
+        className={`group rounded-md ${
           lockedByParticipant ? "cursor-not-allowed" : "cursor-move"
         }`}
-        onPointerDown={onPointerDown}
+        onPointerDown={() => onPointerDown?.(tableData)}
       >
         <div
           onDoubleClick={openEditor}
-          className={`border-2 hover:border-dashed hover:border-blue-500
+          className={`border-2 hover:border-dashed hover:border-blue-500 shadow-sm
                select-none rounded-lg w-full ${
                  settings.mode === "light"
                    ? "bg-zinc-100 text-zinc-800"
@@ -440,11 +440,15 @@ export default function Table({
           </div>
 
           {visibleFieldEntries.map(({ field: e }, i) => {
+            if (!settings.showFieldSummary || hoveredField !== i) {
+              return <div key={e.id ?? i}>{field(e, i)}</div>;
+            }
             const resolved = resolveType(database, e.type);
             const reference = getFieldReference(e);
-            return settings.showFieldSummary ? (
+            return (
               <Popover
                 key={e.id ?? i}
+                visible={true}
                 content={
                   <div className="popover-theme">
                     <div
@@ -521,30 +525,28 @@ export default function Table({
               >
                 {field(e, i)}
               </Popover>
-            ) : (
-              field(e, i)
             );
           })}
         </div>
       </foreignObject>
-      <SideSheet
-        title={t("edit")}
-        size="small"
-        visible={isSideSheetEditorVisible}
-        onCancel={() =>
-          setSelectedElement((prev) => ({
-            ...prev,
-            open: !prev.open,
-          }))
-        }
-        style={{ paddingBottom: "16px" }}
-      >
-        {isSideSheetEditorVisible && (
+      {isSideSheetEditorVisible && (
+        <SideSheet
+          title={t("edit")}
+          size="small"
+          visible={true}
+          onCancel={() =>
+            setSelectedElement((prev) => ({
+              ...prev,
+              open: !prev.open,
+            }))
+          }
+          style={{ paddingBottom: "16px" }}
+        >
           <div className="sidesheet-theme">
             <TableInfo data={tableData} />
           </div>
-        )}
-      </SideSheet>
+        </SideSheet>
+      )}
     </>
   );
 
@@ -675,3 +677,5 @@ export default function Table({
     );
   }
 }
+
+export default memo(Table);

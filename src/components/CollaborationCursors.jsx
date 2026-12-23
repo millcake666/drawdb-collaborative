@@ -5,16 +5,16 @@ export default function CollaborationCursors() {
   const {
     canvas: { screenSize },
     coords: { toScreenSpace },
-    pointer,
+    pointer: { subscribePointer },
   } = useCanvas();
   const { emitAwareness, identity, participants, remoteCursors } = useCollab();
-  const pointerX = pointer.spaces.diagram.x;
-  const pointerY = pointer.spaces.diagram.y;
 
   useEffect(() => {
-    if (!pointer.active) return;
-    emitAwareness({ x: pointerX, y: pointerY });
-  }, [emitAwareness, pointer.active, pointerX, pointerY]);
+    return subscribePointer(({ active, diagram }) => {
+      if (!active) return;
+      emitAwareness({ x: diagram.x, y: diagram.y });
+    });
+  }, [subscribePointer, emitAwareness]);
 
   return Object.entries(remoteCursors).map(([clientId, cursor]) => {
     const participant = participants.find((item) => item.clientId === clientId);

@@ -17,18 +17,16 @@ export const CanvasContext = createContext({
     toScreenSpace(coords) {
       return coords;
     },
+    getPointerFromEvent() {
+      return { screen: { x: 0, y: 0 }, diagram: { x: 0, y: 0 } };
+    },
   },
   pointer: {
-    active: false,
-    spaces: {
-      screen: {
-        x: 0,
-        y: 0,
-      },
-      diagram: {
-        x: 0,
-        y: 0,
-      },
+    getPointer() {
+      return { active: false, screen: { x: 0, y: 0 }, diagram: { x: 0, y: 0 } };
+    },
+    subscribePointer() {
+      return () => {};
     },
     style: "default",
     setStyle() {},
@@ -67,99 +65,129 @@ export function CanvasContextProvider({ children, ...attrs }) {
     [transform.pan.x, transform.pan.y, viewBoxSize.x, viewBoxSize.y],
   );
 
+  // Keep latest geometry in refs so pointer movement never triggers React re-renders
+  const screenSizeRef = useRef(screenSize);
+  const viewBoxRef = useRef(viewBox);
+  screenSizeRef.current = screenSize;
+  viewBoxRef.current = viewBox;
+
+  const pointerActiveRef = useRef(false);
+  const pointerScreenRef = useRef({ x: 0, y: 0 });
+  const pointerDiagramRef = useRef({ x: 0, y: 0 });
+  const pointerListenersRef = useRef(new Set());
+  const [pointerStyle, setPointerStyle] = useState("default");
+
   const toDiagramSpace = useCallback(
     (coord) => ({
       x:
         typeof coord.x === "number"
-          ? (coord.x / screenSize.x) * viewBox.width + viewBox.left
+          ? (coord.x / (screenSize.x || 1)) * viewBox.width + viewBox.left
           : undefined,
       y:
         typeof coord.y === "number"
-          ? (coord.y / screenSize.y) * viewBox.height + viewBox.top
+          ? (coord.y / (screenSize.y || 1)) * viewBox.height + viewBox.top
           : undefined,
     }),
-    [
-      screenSize.x,
-      screenSize.y,
-      viewBox.height,
-      viewBox.left,
-      viewBox.top,
-      viewBox.width,
-    ],
+    [screenSize.x, screenSize.y, viewBox.height, viewBox.left, viewBox.top, viewBox.width],
   );
 
   const toScreenSpace = useCallback(
     (coord) => ({
       x:
         typeof coord.x === "number"
-          ? ((coord.x - viewBox.left) / viewBox.width) * screenSize.x
+          ? ((coord.x - viewBox.left) / (viewBox.width || 1)) * screenSize.x
           : undefined,
       y:
         typeof coord.y === "number"
-          ? ((coord.y - viewBox.top) / viewBox.height) * screenSize.y
+          ? ((coord.y - viewBox.top) / (viewBox.height || 1)) * screenSize.y
           : undefined,
     }),
-    [
-      screenSize.x,
-      screenSize.y,
-      viewBox.height,
-      viewBox.left,
-      viewBox.top,
-      viewBox.width,
-    ],
+    [screenSize.x, screenSize.y, viewBox.height, viewBox.left, viewBox.top, viewBox.width],
   );
 
-  const [pointerScreenCoords, setPointerScreenCoords] = useState({
-    x: 0,
-    y: 0,
-  });
-  const [pointerActive, setPointerActive] = useState(false);
-  const pointerDiagramCoords = useMemo(
-    () => toDiagramSpace(pointerScreenCoords),
-    [pointerScreenCoords, toDiagramSpace],
+  const getPointerFromEvent = useCallback((e) => {
+    const el = canvasWrapRef.current;
+    if (!el || !e) {
+      return { screen: pointerScreenRef.current, diagram: pointerDiagramRef.current };
+    }
+    const bounds = el.getBoundingClientRect();
+    const sx = e.clientX - bounds.left;
+    const sy = e.clientY - bounds.top;
+    const vb = viewBoxRef.current;
+    const ss = screenSizeRef.current;
+    const dx = (sx / (ss.x || bounds.width || 1)) * vb.width + vb.left;
+    const dy = (sy / (ss.y || bounds.height || 1)) * vb.height + vb.top;
+    return {
+      screen: { x: sx, y: sy },
+      diagram: { x: dx, y: dy },
+    };
+  }, []);
+
+  const getPointer = useCallback(
+    () => ({
+      active: pointerActiveRef.current,
+      screen: pointerScreenRef.current,
+      diagram: pointerDiagramRef.current,
+    }),
+    [],
   );
-  const [pointerStyle, setPointerStyle] = useState("default");
 
-  /**
-   * @param {PointerEvent} e
-   */
-  function detectPointerMovement(e) {
-    const targetElm = /** @type {HTMLElement | null} */ (e.currentTarget);
-    if (!e.isPrimary || !targetElm) return;
+  const subscribePointer = useCallback((listener) => {
+    pointerListenersRef.current.add(listener);
+    return () => {
+      pointerListenersRef.current.delete(listener);
+    };
+  }, []);
 
-    const canvasBounds = targetElm.getBoundingClientRect();
+  const detectPointerMovement = useCallback(
+    (e) => {
+      if (!e.isPrimary) return;
+      const { screen, diagram } = getPointerFromEvent(e);
+      pointerActiveRef.current = true;
+      pointerScreenRef.current = screen;
+      pointerDiagramRef.current = diagram;
+      if (pointerListenersRef.current.size > 0) {
+        const payload = { active: true, screen, diagram };
+        for (const listener of pointerListenersRef.current) {
+          listener(payload);
+        }
+      }
+    },
+    [getPointerFromEvent],
+  );
 
-    setPointerActive(true);
-    setPointerScreenCoords({
-      x: e.clientX - canvasBounds.left,
-      y: e.clientY - canvasBounds.top,
-    });
-  }
-
-  // Important for touch screen devices!
   useEventListener("pointerdown", detectPointerMovement, canvasWrapRef);
-
   useEventListener("pointermove", detectPointerMovement, canvasWrapRef);
 
-  const contextValue = {
-    canvas: {
+  const contextValue = useMemo(
+    () => ({
+      canvas: {
+        screenSize,
+        viewBox,
+      },
+      coords: {
+        toDiagramSpace,
+        toScreenSpace,
+        getPointerFromEvent,
+      },
+      pointer: {
+        getPointer,
+        subscribePointer,
+        style: pointerStyle,
+        setStyle: setPointerStyle,
+      },
+    }),
+    [
       screenSize,
       viewBox,
-    },
-    coords: {
       toDiagramSpace,
       toScreenSpace,
-    },
-    pointer: {
-      active: pointerActive,
-      spaces: {
-        screen: pointerScreenCoords,
-        diagram: pointerDiagramCoords,
-      },
-      style: pointerStyle,
-      setStyle: setPointerStyle,
-    },
-  };
+      getPointerFromEvent,
+      getPointer,
+      subscribePointer,
+      pointerStyle,
+    ],
+  );
 
   return (
     <CanvasContext.Provider value={contextValue}>

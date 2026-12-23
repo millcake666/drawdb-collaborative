@@ -1,4 +1,4 @@
-import { Image, Input, Modal as SemiUIModal, Spin } from "@douyinfe/semi-ui";
+import { Image, Input, Modal as SemiUIModal, Spin, Toast } from "@douyinfe/semi-ui";
 import { saveAs } from "file-saver";
 import { Parser } from "node-sql-parser";
 import { Parser as OracleParser } from "oracle-sql-parser";
@@ -20,10 +20,7 @@ import {
 import { isRtl } from "../../../i18n/utils/rtl";
 import { importSQL } from "../../../utils/importSQL";
 import { normalizeSQLForParser } from "../../../utils/importSQL/normalize";
-import {
-  computeAutoLayout,
-  getTablesBoundingBox,
-} from "../../../utils/autoLayout";
+import { getTablesBoundingBox } from "../../../utils/autoLayout";
 import {
   getModalTitle,
   getModalWidth,
@@ -117,25 +114,9 @@ export default function Modal({
     }));
   };
 
-  const overwriteDiagram = async () => {
-    let nextTables = importData.tables;
+  const overwriteDiagram = () => {
+    const nextTables = importData.tables;
     const nextRelationships = importData.relationships;
-    if (importFrom === IMPORT_FROM.DBML && nextTables?.length > 1) {
-      // DBML import: refine layout with ELK
-      try {
-        const { laidOutTables } = await computeAutoLayout({
-          tables: nextTables,
-          relationships: nextRelationships,
-          tableWidth: settings.tableWidth,
-          showComments: settings.showComments,
-          direction: "RIGHT",
-          respectLocked: false,
-        });
-        nextTables = laidOutTables;
-      } catch (err) {
-        console.warn("ELK layout fallback on DBML import:", err);
-      }
-    }
     setTables(nextTables);
     setRelationships(nextRelationships);
     setAreas(importData.subjectAreas ?? []);
@@ -153,9 +134,14 @@ export default function Modal({
       mergeCustomTypes(importData.customTypes);
     }
     fitImportedTables(nextTables, nextRelationships);
+    if (nextTables?.length > 1) {
+      Toast.info(
+        `Imported ${nextTables.length} tables. Click Auto Layout (Ctrl+Shift+L) to arrange.`,
+      );
+    }
   };
 
-  const parseSQLAndLoadDiagram = async () => {
+  const parseSQLAndLoadDiagram = () => {
     const targetDatabase = database === DB.GENERIC ? importDb : database;
 
     let ast = null;
@@ -191,22 +177,7 @@ export default function Modal({
         database,
       );
 
-      let layoutTables = diagramData.tables;
-      if (layoutTables.length > 1) {
-        try {
-          const { laidOutTables } = await computeAutoLayout({
-            tables: layoutTables,
-            relationships: diagramData.relationships,
-            tableWidth: settings.tableWidth,
-            showComments: settings.showComments,
-            direction: "RIGHT",
-            respectLocked: false,
-          });
-          layoutTables = laidOutTables;
-        } catch (err) {
-          console.warn("ELK layout fallback on SQL import:", err);
-        }
-      }
+      const layoutTables = diagramData.tables;
 
       if (importSource.overwrite) {
         setTables(layoutTables);
@@ -228,6 +199,12 @@ export default function Modal({
           setTypes((prev) => [...prev, ...diagramData.types]);
         if (databases[database].hasEnums && diagramData.enums.length)
           setEnums((prev) => [...prev, ...diagramData.enums]);
+      }
+
+      if (layoutTables.length > 1) {
+        Toast.info(
+          `Imported ${layoutTables.length} tables. Click Auto Layout (Ctrl+Shift+L) to arrange.`,
+        );
       }
 
       setUndoStack([]);
@@ -260,7 +237,7 @@ export default function Modal({
       case MODAL.IMPORT:
         if (error.type !== STATUS.ERROR) {
           setTransform((prev) => ({ ...prev, pan: { x: 0, y: 0 } }));
-          await overwriteDiagram();
+          overwriteDiagram();
           setImportData(null);
           setModal(MODAL.NONE);
           setUndoStack([]);
@@ -268,7 +245,7 @@ export default function Modal({
         }
         return;
       case MODAL.IMPORT_SRC:
-        await parseSQLAndLoadDiagram();
+        parseSQLAndLoadDiagram();
         return;
       case MODAL.OPEN:
         if (!selectedDiagramId) return;

@@ -28,7 +28,7 @@ import {
   useCollab,
 } from "../hooks";
 import FloatingControls from "./FloatingControls";
-import { Button, Modal, Spin, Tag, Toast } from "@douyinfe/semi-ui";
+import { Button, Modal, Progress, Tag, Toast } from "@douyinfe/semi-ui";
 import { IconAlertTriangle } from "@douyinfe/semi-icons";
 import { useTranslation } from "react-i18next";
 import { databases } from "../data/databases";
@@ -56,6 +56,10 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
   const [showRestoreModal, setShowRestoreModal] = useState(false);
   const [selectedDb, setSelectedDb] = useState("");
   const [isAutoLayingOut, setIsAutoLayingOut] = useState(false);
+  const [autoLayoutProgress, setAutoLayoutProgress] = useState({
+    percent: 0,
+    stage: "",
+  });
   const [loadError, setLoadError] = useState(null);
   const [searchParams] = useSearchParams();
   const requestedWorkspaceId = searchParams.get("workspaceId") || undefined;
@@ -440,7 +444,7 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
   );
 
   const handleAutoLayout = useCallback(
-    async (direction = "RIGHT") => {
+    async (mode = "SMART_2D") => {
       if (layout.readOnly || isAutoLayingOut) return;
       const movableTables = tables.filter((tbl) => !tbl.hidden && !tbl.locked);
       if (movableTables.length < 2) {
@@ -451,6 +455,13 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
       const movableIds = movableTables.map((tbl) => tbl.id);
       let locksAcquired = false;
       setIsAutoLayingOut(true);
+      setAutoLayoutProgress({
+        percent: 4,
+        stage:
+          connectionState === "connected"
+            ? "Locking tables for layout..."
+            : "Preparing auto-layout...",
+      });
 
       try {
         if (connectionState === "connected") {
@@ -474,15 +485,17 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
           locksAcquired = true;
         }
 
-        const { positionsById, laidOutTables } = await computeAutoLayout({
+        const { positionsById, laidOutTables, stats } = await computeAutoLayout({
           tables,
           relationships,
           tableWidth: settings.tableWidth,
           showComments: settings.showComments,
-          direction,
+          mode,
           respectLocked: true,
+          onProgress: (p) => setAutoLayoutProgress(p),
         });
 
+        setAutoLayoutProgress({ percent: 98, stage: "Applying positions..." });
         setUndoStack((prev) => [
           ...prev,
           {
@@ -502,6 +515,7 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
 
         if (isDiagram && loadedDiagramId && loadedDiagramId !== "blank") {
           if (connectionState === "connected") {
+            setAutoLayoutProgress({ percent: 99, stage: "Syncing with team..." });
             const nextDoc = {
               ...buildDocument(),
               tables: laidOutTables,
@@ -513,11 +527,13 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
             setSaveState(State.SAVING);
           }
         }
-        Toast.success(
-          direction === "DOWN"
-            ? "Tables arranged (Top → Bottom)"
-            : "Tables arranged (Left → Right)",
-        );
+        const label =
+          mode === "DOWN"
+            ? "Top → Bottom"
+            : mode === "RIGHT"
+              ? "Left → Right"
+              : `Smart 2D (${stats?.clusterCount ?? 1} groups)`;
+        Toast.success(`Tables arranged: ${label}`);
       } catch (error) {
         console.error("auto-layout failed:", error);
         Toast.error("Failed to arrange tables.");
@@ -526,6 +542,7 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
           releaseTableLocks(movableIds);
         }
         setIsAutoLayingOut(false);
+        setAutoLayoutProgress({ percent: 0, stage: "" });
       }
     },
     [
@@ -589,9 +606,22 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
             <CollaborationCursors />
           </CanvasContextProvider>
           {isAutoLayingOut && (
-            <div className="absolute inset-0 z-50 flex items-center justify-center bg-white/60 dark:bg-zinc-950/60 backdrop-blur-[1px] cursor-wait">
-              <div className="rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-6 py-4 shadow-lg">
-                <Spin size="large" tip="Arranging tables..." />
+            <div className="absolute inset-0 z-50 flex items-center justify-center bg-white/65 dark:bg-zinc-950/65 backdrop-blur-[2px] cursor-wait">
+              <div className="w-[340px] rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-6 shadow-xl space-y-3">
+                <div className="flex items-center justify-between text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  <span>Auto Layout</span>
+                  <span className="font-mono text-xs text-sky-600 dark:text-sky-400">
+                    {autoLayoutProgress.percent}%
+                  </span>
+                </div>
+                <Progress
+                  percent={autoLayoutProgress.percent}
+                  showInfo={false}
+                  size="large"
+                />
+                <div className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
+                  {autoLayoutProgress.stage || "Arranging tables..."}
+                </div>
               </div>
             </div>
           )}

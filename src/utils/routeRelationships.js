@@ -203,11 +203,13 @@ function computeCandidateYCorridors(obstacles, allRects, y1, y2, laneOffset) {
     candidates.add(bottom + 28 + laneOffset * 0.5);
   }
 
-  return [...candidates].sort((a, b) => {
-    const distA = Math.abs(a - y1) + Math.abs(a - y2);
-    const distB = Math.abs(b - y1) + Math.abs(b - y2);
-    return distA - distB;
-  });
+  return [...candidates]
+    .sort((a, b) => {
+      const distA = Math.abs(a - y1) + Math.abs(a - y2);
+      const distB = Math.abs(b - y1) + Math.abs(b - y2);
+      return distA - distB;
+    })
+    .slice(0, 16);
 }
 
 function computeCandidateXCorridors(allRects, x1, x2) {
@@ -236,9 +238,9 @@ function computeCandidateXCorridors(allRects, x1, x2) {
     }
   }
 
-  return [...candidates].sort(
-    (a, b) => Math.abs(a - (x1 + x2) / 2) - Math.abs(b - (x1 + x2) / 2),
-  );
+  return [...candidates]
+    .sort((a, b) => Math.abs(a - (x1 + x2) / 2) - Math.abs(b - (x1 + x2) / 2))
+    .slice(0, 16);
 }
 
 /**
@@ -353,7 +355,20 @@ export function routeRelationships({
         { x: sRect.right, y: safeY2 },
       ];
     } else {
-      const obstacles = allRects.filter((r) => r.id !== sKey && r.id !== eKey);
+      // Envelope-bounded obstacle subset keeps routing fast even at 200+ edges
+      const envMinX = Math.min(sRect.x, eRect.x) - 80;
+      const envMaxX = Math.max(sRect.right, eRect.right) + 80;
+      const envMinY = Math.min(sRect.y, eRect.y) - 80;
+      const envMaxY = Math.max(sRect.bottom, eRect.bottom) + 80;
+      const obstacles = allRects.filter(
+        (r) =>
+          r.id !== sKey &&
+          r.id !== eKey &&
+          r.right >= envMinX &&
+          r.x <= envMaxX &&
+          r.bottom >= envMinY &&
+          r.y <= envMaxY,
+      );
       const centeredLane = item.laneIndex - (item.laneCount - 1) / 2;
       const laneOffset = centeredLane * LANE_STEP;
       const positiveLane = item.laneIndex * LANE_STEP;

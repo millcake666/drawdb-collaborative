@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, useEffect } from "react";
+import { memo, useMemo, useRef, useState, useEffect } from "react";
 import { Cardinality, ObjectType, Tab } from "../../data/constants";
 import { calcPath, calcCompositePath } from "../../utils/calcPath";
 import { useDiagram, useSettings, useLayout, useSelect } from "../../hooks";
@@ -13,7 +13,7 @@ import {
 
 const labelFontSize = 16;
 
-export default function Relationship({ data, routed = null }) {
+function Relationship({ data, routed = null }) {
   const { settings } = useSettings();
   const { tables, relationships } = useDiagram();
   const { layout } = useLayout();
@@ -182,6 +182,12 @@ export default function Relationship({ data, routed = null }) {
     }
   };
 
+  const isSideSheetOpen =
+    selectedElement.element === ObjectType.RELATIONSHIP &&
+    selectedElement.id === data.id &&
+    selectedElement.open &&
+    !layout.sidebar;
+
   if (!pathValues) return null;
 
   return (
@@ -231,30 +237,29 @@ export default function Relationship({ data, routed = null }) {
           </>
         )}
       </g>
-      <SideSheet
-        title={t("edit")}
-        size="small"
-        visible={
-          selectedElement.element === ObjectType.RELATIONSHIP &&
-          selectedElement.id === data.id &&
-          selectedElement.open &&
-          !layout.sidebar
-        }
-        onCancel={() => {
-          setSelectedElement((prev) => ({
-            ...prev,
-            open: false,
-          }));
-        }}
-        style={{ paddingBottom: "16px" }}
-      >
-        <div className="sidesheet-theme">
-          <RelationshipInfo data={data} />
-        </div>
-      </SideSheet>
+      {isSideSheetOpen && (
+        <SideSheet
+          title={t("edit")}
+          size="small"
+          visible={true}
+          onCancel={() => {
+            setSelectedElement((prev) => ({
+              ...prev,
+              open: false,
+            }));
+          }}
+          style={{ paddingBottom: "16px" }}
+        >
+          <div className="sidesheet-theme">
+            <RelationshipInfo data={data} />
+          </div>
+        </SideSheet>
+      )}
     </>
   );
 }
+
+export default memo(Relationship);
 
 function CardinalityLabel({ x, y, text, r = 12, padding = 14 }) {
   const [textWidth, setTextWidth] = useState(0);
