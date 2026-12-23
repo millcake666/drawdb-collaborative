@@ -33,7 +33,6 @@ import {
   useCollab,
 } from "../../hooks";
 import { useTranslation } from "react-i18next";
-import { useEventListener } from "usehooks-ts";
 import { areFieldsCompatible, getTableHeight } from "../../utils/utils";
 import { getRectFromEndpoints, isInsideRect } from "../../utils/rect";
 import { routeRelationships } from "../../utils/routeRelationships";
@@ -1473,9 +1472,9 @@ export default function Canvas() {
     }
   }, [setTransform]);
 
-  useEventListener(
-    "wheel",
-    (e) => {
+  useEffect(() => {
+    const svgEl = canvasRef.current;
+    const handleCanvasWheel = (e) => {
       e.preventDefault();
       const batch = wheelBatchRef.current;
 
@@ -1501,10 +1500,35 @@ export default function Canvas() {
       if (batch.raf === null) {
         batch.raf = window.requestAnimationFrame(flushWheel);
       }
-    },
-    canvasRef,
-    { passive: false },
-  );
+    };
+
+    const preventBackSwipe = (e) => {
+      if (Math.abs(e.deltaX) === 0) return;
+      let el = e.target;
+      while (el && el !== document.body && el !== document.documentElement) {
+        if (el.nodeType === 1 && el.scrollWidth > el.clientWidth + 1) {
+          const overflowX = window.getComputedStyle(el).overflowX;
+          if (overflowX === "auto" || overflowX === "scroll") {
+            return;
+          }
+        }
+        el = el.parentElement;
+      }
+      e.preventDefault();
+    };
+
+    if (svgEl) {
+      svgEl.addEventListener("wheel", handleCanvasWheel, { passive: false });
+    }
+    window.addEventListener("wheel", preventBackSwipe, { passive: false });
+
+    return () => {
+      if (svgEl) {
+        svgEl.removeEventListener("wheel", handleCanvasWheel);
+      }
+      window.removeEventListener("wheel", preventBackSwipe);
+    };
+  }, [flushWheel]);
 
   useEffect(() => {
     return () => {

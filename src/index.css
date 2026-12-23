@@ -30,9 +30,14 @@
   html,
   body {
     @apply h-full min-h-full;
+    overscroll-behavior: none;
+    overscroll-behavior-x: none;
   }
-  #root {
+  #root,
+  #canvas {
     @apply h-full min-h-full;
+    overscroll-behavior: none;
+    overscroll-behavior-x: none;
   }
 }
 
