@@ -366,13 +366,87 @@ function Relationship({
 
 export default memo(Relationship);
 
+const RelationshipLabelItem = memo(function RelationshipLabelItem({
+  rel,
+  entry,
+  bg,
+  textColor,
+  onEditRelationship,
+  onSelectRelationship,
+}) {
+  const textRef = useRef(null);
+  const [bbox, setBbox] = useState(null);
+
+  useEffect(() => {
+    if (!textRef.current) return;
+    try {
+      const measured = textRef.current.getBBox();
+      if (measured && measured.width > 0 && measured.height > 0) {
+        setBbox({ width: measured.width, height: measured.height });
+      }
+    } catch {
+      // Ignore if element is not yet laid out
+    }
+  }, [entry.labelText]);
+
+  const { x, y } = entry.labelPoint;
+  const w = bbox ? bbox.width + 4 : Math.max(24, entry.labelWidth);
+  const h = bbox ? bbox.height + 2 : 14;
+
+  return (
+    <g
+      className="group/lbl"
+      style={{ cursor: "pointer" }}
+      onPointerDown={(e) => {
+        if (e.button === 0) {
+          e.stopPropagation();
+          onSelectRelationship?.(rel);
+        }
+      }}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        onEditRelationship?.(rel);
+      }}
+    >
+      <title>{rel.name} (даблклик для редактирования)</title>
+      <rect
+        x={x - w / 2}
+        y={y - h / 2}
+        width={w}
+        height={h}
+        rx={2}
+        ry={2}
+        fill={bg}
+        fillOpacity={0.9}
+        stroke="none"
+      />
+      <text
+        ref={textRef}
+        x={x}
+        y={y}
+        fill={textColor}
+        fontSize={11}
+        fontWeight={500}
+        fontFamily="ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
+        textAnchor="middle"
+        dominantBaseline="central"
+        className="group-hover/lbl:!fill-sky-500 transition-colors"
+      >
+        {entry.labelText}
+      </text>
+    </g>
+  );
+});
+
 /**
- * Top SVG layer rendering crisp collision-free pill badges above tables
- * so FK labels never get hidden behind cards or stacked on top of each other.
+ * Top SVG layer rendering crisp collision-free borderless labels above tables
+ * so FK labels stay readable, never block wires excessively, and open editor on double-click.
  */
 export const RelationshipLabelLayer = memo(function RelationshipLabelLayer({
   relationships,
   routedRelationships,
+  onEditRelationship,
+  onSelectRelationship,
 }) {
   const { settings } = useSettings();
   if (!settings.showRelationshipLabels) return null;
@@ -382,40 +456,20 @@ export const RelationshipLabelLayer = memo(function RelationshipLabelLayer({
   const textColor = isDark ? "#cbd5e1" : "#3f3f46";
 
   return (
-    <g className="pointer-events-none select-none">
+    <g className="select-none">
       {relationships.map((rel) => {
         const entry = routedRelationships.get(rel.id);
         if (!entry || !entry.labelText || entry.labelOverflow) return null;
-        const { x, y } = entry.labelPoint;
-        const w = entry.labelWidth;
-        const h = entry.labelHeight;
         return (
-          <g key={`lbl_${rel.id}`}>
-            <title>{rel.name}</title>
-            <rect
-              x={x - w / 2}
-              y={y - h / 2}
-              width={w}
-              height={h}
-              rx={3}
-              ry={3}
-              fill={bg}
-              fillOpacity={0.9}
-              stroke="none"
-            />
-            <text
-              x={x}
-              y={y}
-              fill={textColor}
-              fontSize={11}
-              fontWeight={500}
-              fontFamily="ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
-              textAnchor="middle"
-              dominantBaseline="central"
-            >
-              {entry.labelText}
-            </text>
-          </g>
+          <RelationshipLabelItem
+            key={`lbl_${rel.id}`}
+            rel={rel}
+            entry={entry}
+            bg={bg}
+            textColor={textColor}
+            onEditRelationship={onEditRelationship}
+            onSelectRelationship={onSelectRelationship}
+          />
         );
       })}
     </g>

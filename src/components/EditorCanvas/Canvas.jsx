@@ -193,6 +193,8 @@ const DiagramScene = memo(function DiagramScene({
   onWaypointPointerDown,
   onWaypointDoubleClick,
   onWaypointContextMenu,
+  onEditRelationship,
+  onSelectRelationship,
 }) {
   return (
     <>
@@ -233,6 +235,8 @@ const DiagramScene = memo(function DiagramScene({
       <RelationshipLabelLayer
         relationships={relationships}
         routedRelationships={routedRelationships}
+        onEditRelationship={onEditRelationship}
+        onSelectRelationship={onSelectRelationship}
       />
       <Slot name="svg-overlay" />
       {notes.map((n) => (
@@ -405,15 +409,17 @@ export default function Canvas() {
       if (e.key === "Escape") {
         setRelContextMenu(null);
         if (relDragRef.current) {
-          const { pointerId } = relDragRef.current;
+          const { pointerId, moved } = relDragRef.current;
           relDragRef.current = null;
           setRelDragPreview(null);
-          try {
-            if (pointerId !== null) {
-              canvasRef.current?.releasePointerCapture?.(pointerId);
+          if (moved) {
+            try {
+              if (pointerId !== null) {
+                canvasRef.current?.releasePointerCapture?.(pointerId);
+              }
+            } catch {
+              // Ignore
             }
-          } catch {
-            // Ignore
           }
           pointer.setStyle(spacePressedRef.current ? "grab" : "default");
         }
@@ -556,6 +562,18 @@ export default function Canvas() {
     [layout.sidebar, selectedElement.currentTab, setSelectedElement],
   );
 
+  const handleSelectRelationship = useCallback(
+    (rel) => {
+      setSelectedElement((prev) => ({
+        ...prev,
+        element: ObjectType.RELATIONSHIP,
+        id: rel.id,
+        open: false,
+      }));
+    },
+    [setSelectedElement],
+  );
+
   const handleSegmentPointerDown = useCallback(
     (e, rel, routed, segmentIndex) => {
       if (e.button !== 0 || layout.readOnly) return;
@@ -575,7 +593,7 @@ export default function Canvas() {
           ? rel.waypoints.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }))
           : undefined;
 
-      canvasRef.current?.setPointerCapture?.(e.pointerId);
+      // Do NOT capture pointer here — defer setPointerCapture until >3px drag so dblclick fires cleanly on <line>
       relDragRef.current = {
         kind: "segment",
         rel,
@@ -647,7 +665,7 @@ export default function Canvas() {
           : undefined;
       const diagramPos = coords.getPointerFromEvent(e).diagram;
 
-      canvasRef.current?.setPointerCapture?.(e.pointerId);
+      // Do NOT capture pointer here — defer setPointerCapture until >3px drag so dblclick fires cleanly on <circle>
       relDragRef.current = {
         kind: "waypoint",
         rel,
@@ -927,6 +945,11 @@ export default function Canvas() {
           return;
         }
         d.moved = true;
+        try {
+          canvasRef.current?.setPointerCapture?.(d.pointerId);
+        } catch {
+          // Ignore
+        }
       }
       const diagramPos = coords.getPointerFromEvent(e).diagram;
       if (d.kind === "waypoint") {
@@ -1222,12 +1245,14 @@ export default function Canvas() {
       const d = relDragRef.current;
       relDragRef.current = null;
       setRelDragPreview(null);
-      try {
-        if (d.pointerId !== null) {
-          canvasRef.current?.releasePointerCapture?.(d.pointerId);
+      if (d.moved) {
+        try {
+          if (d.pointerId !== null) {
+            canvasRef.current?.releasePointerCapture?.(d.pointerId);
+          }
+        } catch {
+          // Ignore if capture was already released
         }
-      } catch {
-        // Ignore if capture was already released
       }
       if (d.moved && d.latestWaypoints) {
         commitRelationshipWaypoints(
@@ -1504,17 +1529,34 @@ export default function Canvas() {
 
     const preventBackSwipe = (e) => {
       if (Math.abs(e.deltaX) === 0) return;
+      if (e.target?.closest?.("#canvas")) {
+        e.preventDefault();
+        return;
+      }
       let el = e.target;
       while (el && el !== document.body && el !== document.documentElement) {
-        if (el.nodeType === 1 && el.scrollWidth > el.clientWidth + 1) {
+        if (el.nodeType === 1) {
+          const isTabScroll =
+            el.classList?.contains("semi-tabs-bar") ||
+            el.classList?.contains("semi-overflow-list-scroll-wrapper");
           const overflowX = window.getComputedStyle(el).overflowX;
-          if (overflowX === "auto" || overflowX === "scroll") {
+          const isHorizScrollable =
+            isTabScroll ||
+            (el.scrollWidth > el.clientWidth + 1 &&
+              (overflowX === "auto" || overflowX === "scroll"));
+          if (isHorizScrollable) {
+            const atLeft = el.scrollLeft <= 0 && e.deltaX < 0;
+            const atRight =
+              el.scrollLeft + el.clientWidth >= el.scrollWidth - 1 &&
+              e.deltaX > 0;
+            if (atLeft || atRight) {
+              e.preventDefault();
+            }
             return;
           }
         }
         el = el.parentElement;
       }
-      e.preventDefault();
     };
 
     if (svgEl) {
@@ -1612,6 +1654,8 @@ export default function Canvas() {
             onWaypointPointerDown={handleWaypointPointerDown}
             onWaypointDoubleClick={handleWaypointDoubleClick}
             onWaypointContextMenu={handleWaypointContextMenu}
+            onEditRelationship={handleEditRelationship}
+            onSelectRelationship={handleSelectRelationship}
           />
           {linking && (
             <path

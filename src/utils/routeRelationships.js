@@ -9,12 +9,12 @@ import {
 } from "./utils";
 
 const OBSTACLE_PAD = 12;
-const LANE_STEP = 14;
+const LANE_STEP = 18;
 const CORNER_RADIUS = 10;
-const CARDINALITY_OFFSET = 26;
+const CARDINALITY_OFFSET = 20;
 const MAX_LABEL_CHARS = 28;
-const LABEL_HEIGHT = 20;
-const LABEL_CHAR_WIDTH = 6.8;
+const LABEL_HEIGHT = 16;
+const LABEL_CHAR_WIDTH = 6.0;
 const BADGE_MIN_DIST = 22;
 
 function rectOverlapsRect(a, b, pad = 0) {
@@ -65,14 +65,49 @@ function segmentIntersectsLabelRect(seg, rect) {
 }
 
 function declumpCardinalityBadges(entries) {
-  const placedBadges = [];
-  const minDist = (p) => {
-    let best = Infinity;
-    for (const b of placedBadges) {
-      const d = Math.hypot(p.x - b.x, p.y - b.y);
-      if (d < best) best = d;
+  // Build flat segment list so badges also dodge perpendicular wires of other relationships
+  const allSegments = [];
+  for (const entry of entries) {
+    const pts = entry.points;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const dx = Math.abs(b.x - a.x);
+      const dy = Math.abs(b.y - a.y);
+      if (dx < 0.5 && dy < 0.5) continue;
+      allSegments.push({
+        id: entry.id,
+        x1: a.x,
+        y1: a.y,
+        x2: b.x,
+        y2: b.y,
+        minX: Math.min(a.x, b.x),
+        maxX: Math.max(a.x, b.x),
+        minY: Math.min(a.y, b.y),
+        maxY: Math.max(a.y, b.y),
+        horiz: dy < 0.5,
+        vert: dx < 0.5,
+      });
     }
-    return best;
+  }
+
+  const placedBadges = [];
+  const countBadgeCollisions = (p) => {
+    let hits = 0;
+    for (const b of placedBadges) {
+      if (Math.hypot(p.x - b.x, p.y - b.y) < BADGE_MIN_DIST) hits += 1;
+    }
+    return hits;
+  };
+  const countOtherWireHits = (p, entryId) => {
+    const r = { x: p.x - 10, y: p.y - 9, width: 20, height: 18 };
+    let hits = 0;
+    for (let i = 0; i < allSegments.length; i++) {
+      const s = allSegments[i];
+      if (s.id === entryId) continue;
+      if (segmentIntersectsLabelRect(s, r)) hits += 1;
+    }
+    return hits;
   };
 
   const clampDist = (d, totalLen) => {
@@ -87,24 +122,28 @@ function declumpCardinalityBadges(entries) {
       const key = isStart ? "startCardinality" : "endCardinality";
       const origPt = entry[key];
       let chosen = origPt;
+      const origBadgeHits = countBadgeCollisions(origPt);
+      const origWireHits = countOtherWireHits(origPt, entry.id);
 
-      if (minDist(origPt) < BADGE_MIN_DIST) {
+      if (origBadgeHits > 0 || origWireHits > 0) {
         let bestPt = origPt;
-        let bestScore = minDist(origPt);
-        for (const shift of [16, 32, 48]) {
+        let bestPenalty = origBadgeHits * 1000 + origWireHits * 200;
+        for (const shift of [18, 36, 54, 72]) {
           const dist = isStart
             ? clampDist(baseOffset + shift, entry.totalLen)
             : clampDist(entry.totalLen - baseOffset - shift, entry.totalLen);
           const cand = pointAlongPolyline(entry.points, dist);
-          const d = minDist(cand);
-          if (d >= BADGE_MIN_DIST) {
+          const bHits = countBadgeCollisions(cand);
+          const wHits = countOtherWireHits(cand, entry.id);
+          const penalty = bHits * 1000 + wHits * 200 + shift * 0.1;
+          if (bHits === 0 && wHits === 0) {
             bestPt = cand;
-            bestScore = d;
+            bestPenalty = 0;
             break;
           }
-          if (d > bestScore) {
+          if (penalty < bestPenalty) {
+            bestPenalty = penalty;
             bestPt = cand;
-            bestScore = d;
           }
         }
         chosen = bestPt;
@@ -164,7 +203,7 @@ function solveLabelPositions(entries, allRects, cardinalityRects = []) {
       continue;
     }
 
-    const labelWidth = Math.max(40, Math.round(labelText.length * LABEL_CHAR_WIDTH + 18));
+    const labelWidth = Math.max(36, Math.round(labelText.length * LABEL_CHAR_WIDTH + 6));
     const labelHeight = LABEL_HEIGHT;
     const pts = entry.points;
     const mid = entry.labelPoint;
@@ -681,27 +720,90 @@ export function routeRelationships({
 
     let mode = "right_to_left";
     let bucketKey = "";
+    let yL = y1;
+    let yR = y2;
+    let corridorLeft = sRect.right;
+    let corridorRight = eRect.x;
     if (sRect.right + 28 <= eRect.x) {
       mode = "lr";
-      bucketKey = `lr:${Math.round(sRect.right / 40)}:${Math.round(eRect.x / 40)}`;
+      corridorLeft = sRect.right;
+      corridorRight = eRect.x;
+      yL = y1;
+      yR = y2;
+      bucketKey = `corridor:${Math.round(corridorLeft / 40)}:${Math.round(corridorRight / 40)}`;
     } else if (eRect.right + 28 <= sRect.x) {
       mode = "rl";
-      bucketKey = `rl:${Math.round(eRect.right / 40)}:${Math.round(sRect.x / 40)}`;
+      corridorLeft = eRect.right;
+      corridorRight = sRect.x;
+      yL = y2;
+      yR = y1;
+      bucketKey = `corridor:${Math.round(corridorLeft / 40)}:${Math.round(corridorRight / 40)}`;
     } else {
       mode = "stacked";
       bucketKey = `st:${Math.round(Math.max(sRect.right, eRect.right) / 40)}`;
     }
 
-    const item = { rel, sKey, eKey, sRect, eRect, y1, y2, mode, bucketKey, laneIndex: 0, laneCount: 1 };
+    const item = {
+      rel,
+      sKey,
+      eKey,
+      sRect,
+      eRect,
+      y1,
+      y2,
+      yL,
+      yR,
+      corridorLeft,
+      corridorRight,
+      mode,
+      bucketKey,
+      laneIndex: 0,
+      laneCount: 1,
+    };
     items.push(item);
 
     if (!corridorBuckets.has(bucketKey)) corridorBuckets.set(bucketKey, []);
     corridorBuckets.get(bucketKey).push(item);
   }
 
-  // Assign centered lane indices ordered by average Y to reduce crossings
-  for (const bucket of corridorBuckets.values()) {
-    bucket.sort((a, b) => a.y1 + a.y2 - (b.y1 + b.y2));
+  // Exact crossing-minimizing lane ordering per unified corridor (2-opt swaps)
+  const strictlyBetween = (v, a, b) =>
+    v > Math.min(a, b) + 1 && v < Math.max(a, b) - 1;
+  const corridorPairCrossings = (leftItem, rightItem) =>
+    (strictlyBetween(rightItem.yL, leftItem.yL, leftItem.yR) ? 1 : 0) +
+    (strictlyBetween(leftItem.yR, rightItem.yL, rightItem.yR) ? 1 : 0);
+  const totalBucketCrossings = (bucket) => {
+    let total = 0;
+    for (let i = 0; i < bucket.length; i++) {
+      for (let j = i + 1; j < bucket.length; j++) {
+        total += corridorPairCrossings(bucket[i], bucket[j]);
+      }
+    }
+    return total;
+  };
+
+  for (const [bKey, bucket] of corridorBuckets.entries()) {
+    if (bKey.startsWith("corridor:") && bucket.length >= 2) {
+      // Initial heuristic: upward-sloping lines left, downward-sloping lines right
+      bucket.sort((a, b) => (a.yL - a.yR) - (b.yL - b.yR) || (a.yL + a.yR) - (b.yL + b.yR));
+      let bestCross = totalBucketCrossings(bucket);
+      for (let pass = 0; pass < 6 && bestCross > 0; pass++) {
+        let improved = false;
+        for (let i = 0; i < bucket.length - 1; i++) {
+          [bucket[i], bucket[i + 1]] = [bucket[i + 1], bucket[i]];
+          const nextCross = totalBucketCrossings(bucket);
+          if (nextCross < bestCross) {
+            bestCross = nextCross;
+            improved = true;
+          } else {
+            [bucket[i], bucket[i + 1]] = [bucket[i + 1], bucket[i]];
+          }
+        }
+        if (!improved) break;
+      }
+    } else {
+      bucket.sort((a, b) => a.y1 + a.y2 - (b.y1 + b.y2));
+    }
     for (let i = 0; i < bucket.length; i++) {
       bucket[i].laneIndex = i;
       bucket[i].laneCount = bucket.length;
@@ -786,13 +888,26 @@ export function routeRelationships({
           r.bottom >= envMinY &&
           r.y <= envMaxY,
       );
-      const laneStep = Math.min(
-        LANE_STEP,
-        Math.max(4, Math.floor(110 / Math.max(1, item.laneCount))),
-      );
+      const corridorWidth =
+        mode === "lr" || mode === "rl"
+          ? Math.max(0, item.corridorRight - item.corridorLeft)
+          : 160;
+      const laneStep =
+        mode === "lr" || mode === "rl"
+          ? Math.min(
+              26,
+              Math.max(
+                12,
+                Math.floor(Math.max(24, corridorWidth - 104) / Math.max(1, item.laneCount)),
+              ),
+            )
+          : Math.min(
+              LANE_STEP,
+              Math.max(8, Math.floor(110 / Math.max(1, item.laneCount))),
+            );
       const centeredLane = item.laneIndex - (item.laneCount - 1) / 2;
       const laneOffset = centeredLane * laneStep;
-      const positiveLane = Math.min(120, item.laneIndex * laneStep);
+      const positiveLane = Math.min(140, item.laneIndex * laneStep);
 
       let sx, ex, dir1, dir2;
       if (mode === "lr") {
@@ -806,11 +921,11 @@ export function routeRelationships({
         dir1 = -1;
         dir2 = 1;
       } else {
-        // Vertically stacked / overlapping horizontally: try right channel, left channel, then clear vertical corridors outside blocking tables
-        const rightChannelX = Math.max(sRect.right, eRect.right) + 32 + positiveLane;
-        const leftChannelX = Math.min(sRect.x, eRect.x) - 32 - positiveLane;
-        const outerRightX = Math.max(...allRects.map((r) => r.right)) + 36 + positiveLane;
-        const outerLeftX = Math.min(...allRects.map((r) => r.x)) - 36 - positiveLane;
+        // Vertically stacked / overlapping horizontally: start outside cardinality badges (+46)
+        const rightChannelX = Math.max(sRect.right, eRect.right) + 46 + positiveLane;
+        const leftChannelX = Math.min(sRect.x, eRect.x) - 46 - positiveLane;
+        const outerRightX = Math.max(...allRects.map((r) => r.right)) + 48 + positiveLane;
+        const outerLeftX = Math.min(...allRects.map((r) => r.x)) - 48 - positiveLane;
 
         const stackedCandidates = [
           [
@@ -901,10 +1016,11 @@ export function routeRelationships({
 
       if (!rawPoints) {
         const directMid = (sx + ex) / 2 + laneOffset;
+        const padEdge = corridorWidth >= 96 ? 44 : 18;
         const clampedMid =
           dir1 === 1
-            ? Math.max(sx + 18, Math.min(ex - 18, directMid))
-            : Math.min(sx - 18, Math.max(ex + 18, directMid));
+            ? Math.max(sx + padEdge, Math.min(ex - padEdge, directMid))
+            : Math.min(sx - padEdge, Math.max(ex + padEdge, directMid));
 
         // 1. Direct horizontal line when fields align closely and nothing blocks
         if (Math.abs(y1 - y2) <= 2) {
@@ -955,8 +1071,9 @@ export function routeRelationships({
 
         // 4. 5-segment bypass around intermediate obstructing tables using horizontal corridors
         if (!rawPoints) {
-          const stubX1 = sx + dir1 * (24 + Math.min(28, positiveLane * 0.6));
-          const stubX2 = ex + dir2 * (24 + Math.min(28, positiveLane * 0.6));
+          const stubPad = Math.min(42 + Math.min(32, positiveLane * 0.6), Math.max(24, Math.abs(ex - sx) * 0.25));
+          const stubX1 = sx + dir1 * stubPad;
+          const stubX2 = ex + dir2 * stubPad;
           const yCandidates = computeCandidateYCorridors(
             obstacles,
             allRects,

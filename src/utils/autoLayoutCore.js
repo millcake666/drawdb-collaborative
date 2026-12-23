@@ -67,13 +67,42 @@ function packGrid(
   return { positions, width, height: Math.max(0, height) };
 }
 
+function computeFieldPortOffsetY(table, fieldId) {
+  const fields = Array.isArray(table?.fields) ? table.fields : [];
+  if (fields.length === 0) return 57 + 18;
+  const idx = fields.findIndex((f) => String(f.id) === String(fieldId));
+  const safeIdx = idx >= 0 ? idx : 0;
+  return 57 + safeIdx * 37 + 18;
+}
+
+function buildPortEdgesForCluster(keySet, relationships, tableByKey) {
+  const out = [];
+  for (const rel of relationships || []) {
+    const child = String(rel.startTableId);
+    const parent = String(rel.endTableId);
+    if (child === parent || !keySet.has(child) || !keySet.has(parent)) continue;
+    const childTable = tableByKey.get(child);
+    const parentTable = tableByKey.get(parent);
+    if (!childTable || !parentTable) continue;
+    out.push({
+      parent,
+      child,
+      parentOffsetY: computeFieldPortOffsetY(parentTable, rel.endFieldId),
+      childOffsetY: computeFieldPortOffsetY(childTable, rel.startFieldId),
+      weight: 1,
+    });
+  }
+  return out;
+}
+
 /**
- * Compute crossing + Manhattan-length score for a column ordering.
+ * Joint table + port-level edge cost: penalizes exact port crossings,
+ * same-column stacked jumps, multi-column span hops, and vertical port distance.
  */
-function layoutCostForBuckets(buckets, undirectedAdj, heightByKey, rowGap = ROW_GAP) {
+function layoutCostForBuckets(buckets, portEdges, heightByKey, rowGap = ROW_GAP) {
   const colOf = new Map();
   const rowOf = new Map();
-  const yCenterOf = new Map();
+  const yTopOf = new Map();
 
   const colHeights = buckets.map(
     (b) => b.reduce((s, k) => s + (heightByKey.get(k) ?? 160) + rowGap, 0) - rowGap,
@@ -87,62 +116,194 @@ function layoutCostForBuckets(buckets, undirectedAdj, heightByKey, rowGap = ROW_
       const h = heightByKey.get(k) ?? 160;
       colOf.set(k, c);
       rowOf.set(k, r);
-      yCenterOf.set(k, y + h / 2);
+      yTopOf.set(k, y);
       y += h + rowGap;
     }
   }
 
-  // Edge length cost (normalized) + adjacent-column crossing penalty
-  let lengthCost = 0;
-  let crossings = 0;
+  let score = 0;
   const pairEdges = [];
-  const seen = new Set();
 
-  for (const [u, nbs] of undirectedAdj.entries()) {
-    if (!colOf.has(u)) continue;
-    for (const [v, w] of nbs.entries()) {
-      if (!colOf.has(v)) continue;
-      const pk = u < v ? `${u}|${v}` : `${v}|${u}`;
-      if (seen.has(pk)) continue;
-      seen.add(pk);
-      const cu = colOf.get(u);
-      const cv = colOf.get(v);
-      const yu = yCenterOf.get(u);
-      const yv = yCenterOf.get(v);
-      lengthCost += w * (Math.abs(cu - cv) * 260 + Math.abs(yu - yv));
-      if (Math.abs(cu - cv) === 1) {
-        const leftKey = cu < cv ? u : v;
-        const rightKey = cu < cv ? v : u;
-        pairEdges.push({
-          lc: Math.min(cu, cv),
-          lr: rowOf.get(leftKey),
-          rr: rowOf.get(rightKey),
-        });
+  for (const e of portEdges) {
+    const cp = colOf.get(e.parent);
+    const cc = colOf.get(e.child);
+    if (cp === undefined || cc === undefined) continue;
+    const yP = yTopOf.get(e.parent) + e.parentOffsetY;
+    const yC = yTopOf.get(e.child) + e.childOffsetY;
+    const span = Math.abs(cp - cc);
+
+    score += Math.abs(yP - yC) * 0.8 * e.weight;
+    if (span === 0) {
+      const rowDiff = Math.abs(rowOf.get(e.parent) - rowOf.get(e.child));
+      score += 260 + (rowDiff > 1 ? 380 : 0);
+    } else if (span >= 2) {
+      score += 220 * (span - 1);
+    } else {
+      const leftY = cp < cc ? yP : yC;
+      const rightY = cp < cc ? yC : yP;
+      pairEdges.push({
+        lc: Math.min(cp, cc),
+        ly: leftY,
+        ry: rightY,
+      });
+    }
+  }
+
+  let crossings = 0;
+  for (let i = 0; i < pairEdges.length; i++) {
+    const a = pairEdges[i];
+    for (let j = i + 1; j < pairEdges.length; j++) {
+      const b = pairEdges[j];
+      if (a.lc !== b.lc) continue;
+      if ((a.ly - b.ly) * (a.ry - b.ry) < 0) crossings += 1;
+    }
+  }
+
+  return score + crossings * 480;
+}
+
+/**
+ * Vertically relax tables inside each column to snap connected FK/PK ports onto
+ * exact straight horizontal lines (0-bend edges) while preserving minimum gaps.
+ */
+function alignColumnsForStraightEdges(buckets, portEdges, heightByKey, rowGap = ROW_GAP, initialYByKey = null) {
+  const minRowGap = Math.max(24, Math.round(rowGap * 0.55));
+  const yTopOf = new Map();
+  const baselineY = new Map();
+  const colOf = new Map();
+
+  const colHeights = buckets.map(
+    (b) => b.reduce((s, k) => s + (heightByKey.get(k) ?? 160) + rowGap, 0) - rowGap,
+  );
+  const maxH = Math.max(...colHeights, 0);
+
+  for (let c = 0; c < buckets.length; c++) {
+    let y = (maxH - colHeights[c]) / 2;
+    for (const k of buckets[c]) {
+      const startY = initialYByKey?.has(k) ? initialYByKey.get(k) : y;
+      yTopOf.set(k, startY);
+      baselineY.set(k, startY);
+      colOf.set(k, c);
+      y += (heightByKey.get(k) ?? 160) + rowGap;
+    }
+  }
+
+  // Adjacency for adjacent-column edges
+  const adjPorts = new Map();
+  for (const b of buckets) {
+    for (const k of b) adjPorts.set(k, []);
+  }
+  for (const e of portEdges) {
+    const cp = colOf.get(e.parent);
+    const cc = colOf.get(e.child);
+    if (cp === undefined || cc === undefined || Math.abs(cp - cc) !== 1) continue;
+    adjPorts.get(e.parent).push({ selfOff: e.parentOffsetY, other: e.child, otherOff: e.childOffsetY });
+    adjPorts.get(e.child).push({ selfOff: e.childOffsetY, other: e.parent, otherOff: e.parentOffsetY });
+  }
+
+  const enforceColumnGaps = (col) => {
+    for (let i = 1; i < col.length; i++) {
+      const prev = col[i - 1];
+      const curr = col[i];
+      const minTop = yTopOf.get(prev) + (heightByKey.get(prev) ?? 160) + minRowGap;
+      if (yTopOf.get(curr) < minTop) {
+        yTopOf.set(curr, minTop);
+      }
+    }
+  };
+
+  for (let pass = 0; pass < 3; pass++) {
+    const colOrder =
+      pass % 2 === 0
+        ? buckets.map((_, idx) => idx)
+        : buckets.map((_, idx) => buckets.length - 1 - idx);
+
+    for (const c of colOrder) {
+      const col = buckets[c];
+      for (let i = 0; i < col.length; i++) {
+        const k = col[i];
+        const links = adjPorts.get(k) || [];
+        if (links.length === 0) continue;
+
+        const minY =
+          i === 0
+            ? -Infinity
+            : yTopOf.get(col[i - 1]) + (heightByKey.get(col[i - 1]) ?? 160) + minRowGap;
+
+        const rawCands = [baselineY.get(k), yTopOf.get(k)];
+        const exactCands = [];
+        for (const ln of links) {
+          const otherPortY = yTopOf.get(ln.other) + ln.otherOff;
+          const cy = Math.round(otherPortY - ln.selfOff);
+          exactCands.push(cy);
+          rawCands.push(cy);
+        }
+        if (exactCands.length >= 2) {
+          rawCands.push(Math.round(median(exactCands)));
+        }
+
+        let bestY = Math.max(minY === -Infinity ? rawCands[0] : minY, yTopOf.get(k));
+        let bestScore = Infinity;
+
+        for (const rawY of rawCands) {
+          const candY = minY === -Infinity ? rawY : Math.max(minY, rawY);
+          // Avoid slamming wildly into lower sibling if moving down would cascade too far
+          let score = 0.12 * Math.abs(candY - baselineY.get(k));
+          for (const ln of links) {
+            const selfPortY = candY + ln.selfOff;
+            const otherPortY = yTopOf.get(ln.other) + ln.otherOff;
+            const diff = Math.abs(selfPortY - otherPortY);
+            score += diff;
+            if (diff <= 1) score -= 320;
+          }
+          if (i < col.length - 1) {
+            const nextMin = candY + (heightByKey.get(k) ?? 160) + minRowGap;
+            const push = Math.max(0, nextMin - yTopOf.get(col[i + 1]));
+            score += push * 0.35;
+          }
+          if (score < bestScore) {
+            bestScore = score;
+            bestY = candY;
+          }
+        }
+        yTopOf.set(k, bestY);
+        enforceColumnGaps(col);
       }
     }
   }
 
-  for (let i = 0; i < pairEdges.length; i++) {
-    for (let j = i + 1; j < pairEdges.length; j++) {
-      const a = pairEdges[i];
-      const b = pairEdges[j];
-      if (a.lc !== b.lc) continue;
-      if ((a.lr - b.lr) * (a.rr - b.rr) < 0) crossings += 1;
+  // Normalize minY = 0 so cluster height matches packClusters2D accurately
+  let minAllY = Infinity;
+  let maxAllY = -Infinity;
+  for (const col of buckets) {
+    enforceColumnGaps(col);
+    for (const k of col) {
+      const top = yTopOf.get(k);
+      const bottom = top + (heightByKey.get(k) ?? 160);
+      if (top < minAllY) minAllY = top;
+      if (bottom > maxAllY) maxAllY = bottom;
     }
   }
-
-  return crossings * 420 + lengthCost;
+  const shift = Number.isFinite(minAllY) ? -minAllY : 0;
+  for (const [k, y] of yTopOf.entries()) {
+    yTopOf.set(k, Math.round(y + shift));
+  }
+  return {
+    yTopOf,
+    height: Math.max(0, Math.round(maxAllY - minAllY)),
+  };
 }
 
 /**
  * Snap continuous 2D coordinates (from ELK stress) into crisp aligned columns,
- * then apply barycenter sweeps + adjacent-swap 2-opt refinement to minimize edge
- * crossings and Manhattan edge lengths.
+ * co-optimize table columns + row order using exact port crossings, and align
+ * connected FK/PK ports vertically for straight 0-bend edges.
  */
 function snapAndRefineColumns(
   tableKeys,
   elkCoords,
   internalEdges,
+  portEdges,
   heightByKey,
   tableWidth,
   { colGap = COL_GAP, rowGap = ROW_GAP } = {},
@@ -318,15 +479,15 @@ function snapAndRefineColumns(
     }
   }
 
-  // Greedy adjacent-swap 2-opt refinement minimizing crossings + Manhattan length
-  let bestCost = layoutCostForBuckets(buckets, undirectedAdj, heightByKey, rowGap);
-  for (let iter = 0; iter < 4; iter++) {
+  // Greedy adjacent-swap 2-opt refinement minimizing exact port crossings + span cost
+  let bestCost = layoutCostForBuckets(buckets, portEdges, heightByKey, rowGap);
+  for (let iter = 0; iter < 5; iter++) {
     let improved = false;
     for (let c = 0; c < buckets.length; c++) {
       const bucket = buckets[c];
       for (let i = 0; i < bucket.length - 1; i++) {
         [bucket[i], bucket[i + 1]] = [bucket[i + 1], bucket[i]];
-        const candidateCost = layoutCostForBuckets(buckets, undirectedAdj, heightByKey, rowGap);
+        const candidateCost = layoutCostForBuckets(buckets, portEdges, heightByKey, rowGap);
         if (candidateCost + 1 < bestCost) {
           bestCost = candidateCost;
           improved = true;
@@ -338,23 +499,65 @@ function snapAndRefineColumns(
     if (!improved) break;
   }
 
-  const colHeights = buckets.map(
-    (b) => b.reduce((sum, k) => sum + (heightByKey.get(k) ?? 160) + rowGap, 0) - rowGap,
-  );
-  const maxColHeight = Math.max(...colHeights, 0);
+  // Column-shift co-optimization for small/medium clusters (<= 22 tables)
+  if (n <= 22 && buckets.length >= 2) {
+    for (let pass = 0; pass < 3; pass++) {
+      let movedAny = false;
+      for (const k of tableKeys) {
+        const srcCol = buckets.findIndex((b) => b.includes(k));
+        if (srcCol === -1 || buckets[srcCol].length < 2) continue;
+        const srcIdx = buckets[srcCol].indexOf(k);
+        let bestMove = null;
+        let moveBestCost = bestCost;
+
+        for (const dir of [-1, 1]) {
+          const dstCol = srcCol + dir;
+          if (dstCol < 0 || dstCol >= buckets.length) continue;
+          // Temporarily remove k from srcCol
+          buckets[srcCol].splice(srcIdx, 1);
+          for (let insertAt = 0; insertAt <= buckets[dstCol].length; insertAt++) {
+            buckets[dstCol].splice(insertAt, 0, k);
+            const cost = layoutCostForBuckets(buckets, portEdges, heightByKey, rowGap);
+            if (cost + 1 < moveBestCost) {
+              moveBestCost = cost;
+              bestMove = { dstCol, insertAt };
+            }
+            buckets[dstCol].splice(insertAt, 1);
+          }
+          // Restore k into srcCol
+          buckets[srcCol].splice(srcIdx, 0, k);
+        }
+
+        if (bestMove) {
+          buckets[srcCol].splice(srcIdx, 1);
+          buckets[bestMove.dstCol].splice(bestMove.insertAt, 0, k);
+          bestCost = moveBestCost;
+          movedAny = true;
+        }
+      }
+      if (!movedAny) break;
+    }
+  }
+
+  // Relax vertical positions inside each column to snap connected ports into straight 0-bend lines
+  const aligned = alignColumnsForStraightEdges(buckets, portEdges, heightByKey, rowGap);
 
   for (let c = 0; c < buckets.length; c++) {
     const x = Math.round(c * (tableWidth + colGap));
-    let y = Math.round((maxColHeight - colHeights[c]) / 2);
     for (const k of buckets[c]) {
-      positions.set(k, { x, y });
-      y += Math.round((heightByKey.get(k) ?? 160) + rowGap);
+      positions.set(k, { x, y: aligned.yTopOf.get(k) ?? 0 });
     }
   }
 
   const width =
     buckets.length * tableWidth + Math.max(0, buckets.length - 1) * colGap;
-  return { positions, width, height: Math.max(0, Math.round(maxColHeight)) };
+  return {
+    positions,
+    width,
+    height: aligned.height,
+    buckets,
+    portEdges,
+  };
 }
 
 /**
@@ -1180,10 +1383,12 @@ export async function computeLayoutCore({
           );
         }
 
+        const portEdges = buildPortEdgesForCluster(keySet, relationships, tableByKey);
         const refined = snapAndRefineColumns(
           cluster.keys,
           elkCoords,
           internalEdges,
+          portEdges,
           heightByKey,
           tableWidth,
           { colGap: effectiveColGap, rowGap: effectiveRowGap },
@@ -1248,6 +1453,52 @@ export async function computeLayoutCore({
       freezeTop,
       freezeBottom,
     });
+    // Re-align tables vertically with the updated FK field offsets for extra straight 0-bend lines
+    if (Object.keys(reorderedFieldsById).length > 0 && mode === "SMART_2D") {
+      const updatedTableByKey = new Map();
+      for (const t of tables) {
+        const key = String(t.id);
+        const nextFields = reorderedFieldsById[key];
+        updatedTableByKey.set(key, nextFields ? { ...t, fields: nextFields } : t);
+      }
+      // Group movable tables by X column within each connected vertical band (avoid shifting locked tables)
+      const lockedSet = new Set(fixedTables.map((t) => String(t.id)));
+      const colGroups = new Map();
+      for (const k of movableKeys) {
+        const pos = positions.get(k);
+        if (!pos) continue;
+        const bucketX = Math.round(pos.x / 20) * 20;
+        if (!colGroups.has(bucketX)) colGroups.set(bucketX, []);
+        colGroups.get(bucketX).push(k);
+      }
+      const sortedXs = [...colGroups.keys()].sort((a, b) => a - b);
+      const colBuckets = sortedXs.map((bx) =>
+        colGroups.get(bx).sort((a, b) => (positions.get(a)?.y ?? 0) - (positions.get(b)?.y ?? 0)),
+      );
+      const reAlignKeys = new Set(movableKeys.filter((k) => !lockedSet.has(k)));
+      const updatedPortEdges = buildPortEdgesForCluster(
+        reAlignKeys,
+        relationships,
+        updatedTableByKey,
+      );
+      // Only re-align single-cluster cohesive schemas so multi-cluster 2D skyline spacing stays intact
+      if (stats.clusterCount === 1 && colBuckets.length >= 2) {
+        const initY = new Map(movableKeys.map((k) => [k, positions.get(k)?.y ?? 0]));
+        const reAligned = alignColumnsForStraightEdges(
+          colBuckets,
+          updatedPortEdges,
+          heightByKey,
+          effectiveRowGap,
+          initY,
+        );
+        for (const k of movableKeys) {
+          const cur = positions.get(k);
+          if (cur && reAligned.yTopOf.has(k)) {
+            positions.set(k, { x: cur.x, y: PADDING + reAligned.yTopOf.get(k) });
+          }
+        }
+      }
+    }
   }
 
   const positionsObj = {};
