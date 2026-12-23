@@ -741,18 +741,11 @@ def _compute_layered_layout(
     return updated_tables, len(positions)
 
 
-def _table_prefix(name: str) -> str:
-    parts = [p for p in str(name or "").lower().split("_") if p]
-    if len(parts) < 2 or len(parts[0]) < 2:
-        return ""
-    return parts[0]
-
-
 def _compute_smart_2d_layout(
     document: dict[str, Any],
     table_width: float = 220.0,
 ) -> tuple[list[dict[str, Any]], int, int]:
-    """Wide DrawSQL-style 2D clustered layout: isolates super-hubs, groups domains, packs widescreen."""
+    """Schema-agnostic 2D graph layout: topology hub isolation, cohesive <=22 blocks, barycenter columns, skyline packing."""
     tables = list(document.get("tables") or [])
     if len(tables) <= 1:
         return tables, len(tables), 1
@@ -764,128 +757,196 @@ def _compute_smart_2d_layout(
         return max(96.0, 57.0 + len(table_by_id[key].get("fields") or []) * 37.0)
 
     in_deg: dict[str, int] = {k: 0 for k in table_by_id}
-    edges: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    edge_weights: dict[tuple[str, str], int] = {}
     for r in refs:
         c = str(r.get("startTableId"))
         p = str(r.get("endTableId"))
         if c == p or c not in table_by_id or p not in table_by_id:
             continue
-        if (p, c) not in seen:
-            seen.add((p, c))
-            edges.append((p, c))
-            in_deg[p] += 1
+        edge_weights[(p, c)] = edge_weights.get((p, c), 0) + 1
+        in_deg[p] += 1
 
-    connected_all = {u for p, c in edges for u in (p, c)}
-    threshold = max(12, int(len(connected_all) * 0.18))
-    hubs = {k for k, d in in_deg.items() if d >= threshold}
+    all_edges = [(p, c, w) for (p, c), w in edge_weights.items()]
+    connected_all = {u for p, c, _ in all_edges for u in (p, c)}
 
-    biz_edges = [(p, c) for p, c in edges if p not in hubs and c not in hubs]
-    biz_nodes = {u for p, c in biz_edges for u in (p, c)}
+    cohesive_limit = 22
+    if len(connected_all) > cohesive_limit:
+        non_zero = sorted(d for d in in_deg.values() if d > 0)
+        med = non_zero[len(non_zero) // 2] if non_zero else 1
+        threshold = max(12, int(len(connected_all) * 0.18), int(med * 2.5))
+        hubs = {k for k, d in in_deg.items() if d >= threshold}
+    else:
+        hubs = set()
+
+    biz_edges = [(p, c, w) for p, c, w in all_edges if p not in hubs and c not in hubs]
+    biz_nodes = {u for p, c, _ in biz_edges for u in (p, c)}
     non_hub_keys = [k for k in table_by_id if k not in hubs]
+    connected_keys = sorted([k for k in non_hub_keys if k in biz_nodes])
+    isolated_keys = sorted(
+        [k for k in non_hub_keys if k not in biz_nodes],
+        key=lambda k: table_by_id[k].get("name", "").lower(),
+    )
 
-    # Build weighted affinity graph for connected non-hub tables
-    adj: dict[str, dict[str, float]] = {k: {} for k in non_hub_keys}
-    for p, c in biz_edges:
-        adj[p][c] = adj[p].get(c, 0.0) + 4.0
-        adj[c][p] = adj[c].get(p, 0.0) + 4.0
-
-    prefix_groups: dict[str, list[str]] = {}
-    for k in non_hub_keys:
-        pref = _table_prefix(table_by_id[k].get("name", ""))
-        if pref:
-            prefix_groups.setdefault(pref, []).append(k)
-
-    for grp in prefix_groups.values():
-        if 2 <= len(grp) <= 20:
-            cgrp = [k for k in grp if k in biz_nodes]
-            for i in range(len(cgrp)):
-                for j in range(i + 1, len(cgrp)):
-                    a, b = cgrp[i], cgrp[j]
-                    adj[a][b] = adj[a].get(b, 0.0) + 1.5
-                    adj[b][a] = adj[b].get(a, 0.0) + 1.5
-
-    # Weighted label propagation on connected tables
-    conn_sorted = sorted([k for k in non_hub_keys if k in biz_nodes], key=lambda k: table_by_id[k].get("name", "").lower())
-    labels = {k: k for k in conn_sorted}
-    for _ in range(15):
-        changed = False
-        for k in conn_sorted:
-            if not adj[k]:
-                continue
-            weights: dict[str, float] = {}
-            for nb, w in adj[k].items():
-                if nb in labels:
-                    weights[labels[nb]] = weights.get(labels[nb], 0.0) + w
-            if not weights:
-                continue
-            best_lbl, best_w = labels[k], weights.get(labels[k], 0.0)
-            for lbl, w in sorted(weights.items()):
-                if w > best_w + 1e-6:
-                    best_lbl, best_w = lbl, w
-            if best_lbl != labels[k]:
-                labels[k] = best_lbl
-                changed = True
-        if not changed:
-            break
-
-    raw_clusters: dict[str, list[str]] = {}
-    for k in conn_sorted:
-        raw_clusters.setdefault(labels[k], []).append(k)
-
-    clusters: list[tuple[str, list[str]]] = []
+    clusters: list[tuple[str, str, list[str]]] = []
     if hubs:
-        clusters.append(("hubs", sorted(hubs)))
-    for grp in sorted(raw_clusters.values(), key=len, reverse=True):
-        for i in range(0, len(grp), 16):
-            clusters.append(("domain", grp[i : i + 16]))
+        clusters.append(("hubs", "hubs", sorted(hubs)))
 
-    # Group isolated tables by prefix
-    iso_keys = sorted([k for k in non_hub_keys if k not in biz_nodes], key=lambda k: table_by_id[k].get("name", "").lower())
-    iso_pref: dict[str, list[str]] = {}
-    iso_single: list[str] = []
-    for k in iso_keys:
-        p = _table_prefix(table_by_id[k].get("name", ""))
-        if p:
-            iso_pref.setdefault(p, []).append(k)
-        else:
-            iso_single.append(k)
-    for grp in sorted(iso_pref.values(), key=len, reverse=True):
-        if len(grp) >= 2:
-            for i in range(0, len(grp), 12):
-                clusters.append(("isolated", grp[i : i + 12]))
-        else:
-            iso_single.extend(grp)
-    for i in range(0, len(iso_single), 12):
-        clusters.append(("isolated", iso_single[i : i + 12]))
+    if 0 < len(connected_keys) <= cohesive_limit:
+        clusters.append(("domain_0", "domain", connected_keys))
+    elif connected_keys:
+        adj: dict[str, dict[str, float]] = {k: {} for k in connected_keys}
+        nbr_sets: dict[str, set[str]] = {k: set() for k in connected_keys}
+        for p, c, w in biz_edges:
+            adj[p][c] = adj[p].get(c, 0.0) + 3.0 * w
+            adj[c][p] = adj[c].get(p, 0.0) + 3.0 * w
+            nbr_sets[p].add(c)
+            nbr_sets[c].add(p)
 
-    # Layout each cluster into clean balanced 2D columns
-    laid_clusters: list[tuple[float, float, dict[str, tuple[float, float]]]] = []
-    for kind, keys in clusters:
+        for i in range(len(connected_keys)):
+            a = connected_keys[i]
+            na = nbr_sets[a]
+            for j in range(i + 1, len(connected_keys)):
+                b = connected_keys[j]
+                nb = nbr_sets[b]
+                shared = len(na & nb)
+                if shared:
+                    jac = shared / len(na | nb)
+                    if jac >= 0.34:
+                        adj[a][b] = adj[a].get(b, 0.0) + jac * 2.5
+                        adj[b][a] = adj[b].get(a, 0.0) + jac * 2.5
+
+        labels = {k: k for k in connected_keys}
+        ordered = sorted(connected_keys, key=lambda k: (-len(nbr_sets[k]), k))
+        for _ in range(15):
+            changed = False
+            for k in ordered:
+                if not adj[k]:
+                    continue
+                weights: dict[str, float] = {}
+                for nb, w in adj[k].items():
+                    weights[labels[nb]] = weights.get(labels[nb], 0.0) + w
+                best_lbl, best_w = labels[k], weights.get(labels[k], 0.0)
+                for lbl, w in sorted(weights.items()):
+                    if w > best_w + 1e-6:
+                        best_lbl, best_w = lbl, w
+                if best_lbl != labels[k]:
+                    labels[k] = best_lbl
+                    changed = True
+            if not changed:
+                break
+
+        raw_clusters: dict[str, list[str]] = {}
+        for k in ordered:
+            raw_clusters.setdefault(labels[k], []).append(k)
+
+        ci = 0
+        for grp in sorted(raw_clusters.values(), key=len, reverse=True):
+            for i in range(0, len(grp), 16):
+                clusters.append((f"domain_{ci}", "domain", grp[i : i + 16]))
+                ci += 1
+
+    for i in range(0, len(isolated_keys), 12):
+        clusters.append((f"iso_{i // 12}", "isolated", isolated_keys[i : i + 12]))
+
+    # Layout each cluster into clean aligned 2D columns with barycenter ordering
+    laid_clusters: list[tuple[str, str, list[str], float, float, dict[str, tuple[float, float]]]] = []
+    for cid, kind, keys in clusters:
         n = len(keys)
-        col_gap = 110.0 if kind == "domain" else 72.0
-        row_gap = 52.0 if kind == "domain" else 48.0
-        cols = 1 if n == 1 else max(2, min(4, int((n * 1.4) ** 0.5 + 0.999)))
+        col_gap = 125.0 if kind == "domain" else 72.0
+        row_gap = 56.0 if kind == "domain" else 48.0
+        cols = n if n <= 3 else max(2, min(4, int((n * 1.35) ** 0.5 + 0.999)))
         cols = min(cols, n)
-        col_y = [0.0] * cols
-        cpos: dict[str, tuple[float, float]] = {}
-        for k in keys:
-            best_c = min(range(cols), key=lambda c: col_y[c])
-            cpos[k] = (round(best_c * (table_width + col_gap)), round(col_y[best_c]))
-            col_y[best_c] += table_height(k) + row_gap
-        cw = cols * table_width + max(0, cols - 1) * col_gap
-        ch = max(col_y) - row_gap
-        laid_clusters.append((cw, max(0.0, ch), cpos))
+
+        if kind == "domain" and n >= 2:
+            kset = set(keys)
+            undir: dict[str, dict[str, float]] = {k: {} for k in keys}
+            topo: dict[str, int] = {k: 0 for k in keys}
+            for p, c, w in biz_edges:
+                if p in kset and c in kset:
+                    undir[p][c] = undir[p].get(c, 0.0) + w
+                    undir[c][p] = undir[c].get(p, 0.0) + w
+                    topo[p] -= 1
+                    topo[c] += 1
+            keys_sorted = sorted(keys, key=lambda k: (topo[k], k))
+            buckets: list[list[str]] = [[] for _ in range(cols)]
+            for idx, k in enumerate(keys_sorted):
+                buckets[min(cols - 1, idx * cols // n)].append(k)
+            buckets = [b for b in buckets if b]
+
+            for p in range(4):
+                fwd = p % 2 == 0
+                rng = range(1, len(buckets)) if fwd else range(len(buckets) - 2, -1, -1)
+                step = 1 if fwd else -1
+                for ci_idx in rng:
+                    ref_pos = {rk: ridx for ridx, rk in enumerate(buckets[ci_idx - step])}
+                    cur_pos = {ck: cidx for cidx, ck in enumerate(buckets[ci_idx])}
+
+                    def bary(k: str) -> float:
+                        ws = sum(w for nb, w in undir[k].items() if nb in ref_pos)
+                        if ws == 0:
+                            return float(cur_pos[k])
+                        return sum(ref_pos[nb] * w for nb, w in undir[k].items() if nb in ref_pos) / ws
+
+                    buckets[ci_idx].sort(key=bary)
+
+            col_h = [sum(table_height(k) + row_gap for k in b) - row_gap for b in buckets]
+            max_h = max(col_h, default=0.0)
+            cpos: dict[str, tuple[float, float]] = {}
+            for c_idx, b in enumerate(buckets):
+                x = round(c_idx * (table_width + col_gap))
+                y = (max_h - col_h[c_idx]) / 2.0
+                for k in b:
+                    cpos[k] = (x, round(y))
+                    y += table_height(k) + row_gap
+            cw = len(buckets) * table_width + max(0, len(buckets) - 1) * col_gap
+            ch = max(0.0, max_h)
+        else:
+            col_y = [0.0] * cols
+            cpos = {}
+            for k in keys:
+                best_c = min(range(cols), key=lambda c: col_y[c])
+                cpos[k] = (round(best_c * (table_width + col_gap)), round(col_y[best_c]))
+                col_y[best_c] += table_height(k) + row_gap
+            cw = cols * table_width + max(0, cols - 1) * col_gap
+            ch = max(0.0, max(col_y) - row_gap)
+
+        laid_clusters.append((cid, kind, keys, cw, ch, cpos))
+
+    # Connectivity-ordered packing
+    cluster_of = {k: cid for cid, _, keys, _, _, _ in laid_clusters for k in keys}
+    cross_w: dict[str, dict[str, int]] = {cid: {} for cid, *_ in laid_clusters}
+    total_cross: dict[str, int] = {cid: 0 for cid, *_ in laid_clusters}
+    for p, c, w in all_edges:
+        ca, cb = cluster_of.get(p), cluster_of.get(c)
+        if ca and cb and ca != cb:
+            cross_w[ca][cb] = cross_w[ca].get(cb, 0) + w
+            cross_w[cb][ca] = cross_w[cb].get(ca, 0) + w
+            total_cross[ca] += w
+            total_cross[cb] += w
+
+    primary = sorted([x for x in laid_clusters if x[1] != "isolated"], key=lambda x: (-total_cross[x[0]], -len(x[2])))
+    isolated = [x for x in laid_clusters if x[1] == "isolated"]
+    ordered_clusters = []
+    if primary:
+        ordered_clusters.append(primary.pop(0))
+    while primary:
+        placed_ids = {x[0] for x in ordered_clusters}
+        best_i = max(
+            range(len(primary)),
+            key=lambda i: (sum(cross_w[primary[i][0]].get(pid, 0) for pid in placed_ids), len(primary[i][2])),
+        )
+        ordered_clusters.append(primary.pop(best_i))
+    ordered_clusters.extend(isolated)
 
     cluster_gap = 150.0
     padding = 64.0
-    total_area = sum((w + cluster_gap) * (h + cluster_gap) for w, h, _ in laid_clusters)
-    max_cw = max((w for w, _, _ in laid_clusters), default=0.0)
+    total_area = sum((w + cluster_gap) * (h + cluster_gap) for _, _, _, w, h, _ in ordered_clusters)
+    max_cw = max((w for _, _, _, w, _, _ in ordered_clusters), default=0.0)
     target_w = max(max_cw, (total_area * 1.65) ** 0.5)
 
     positions: dict[str, tuple[float, float]] = {}
     cur_x, cur_y, row_h = padding, padding, 0.0
-    for cw, ch, cpos in laid_clusters:
+    for _, _, _, cw, ch, cpos in ordered_clusters:
         if cur_x > padding and cur_x + cw > target_w + padding:
             cur_x = padding
             cur_y += row_h + cluster_gap
@@ -904,7 +965,7 @@ def _compute_smart_2d_layout(
         else:
             updated_tables.append(t)
 
-    return updated_tables, len(positions), len(laid_clusters)
+    return updated_tables, len(positions), len(ordered_clusters)
 
 
 @mcp.tool()

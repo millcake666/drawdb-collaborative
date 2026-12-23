@@ -369,9 +369,13 @@ export function routeRelationships({
           r.bottom >= envMinY &&
           r.y <= envMaxY,
       );
+      const laneStep = Math.min(
+        LANE_STEP,
+        Math.max(4, Math.floor(110 / Math.max(1, item.laneCount))),
+      );
       const centeredLane = item.laneIndex - (item.laneCount - 1) / 2;
-      const laneOffset = centeredLane * LANE_STEP;
-      const positiveLane = item.laneIndex * LANE_STEP;
+      const laneOffset = centeredLane * laneStep;
+      const positiveLane = Math.min(120, item.laneIndex * laneStep);
 
       let sx, ex, dir1, dir2;
       if (mode === "lr") {

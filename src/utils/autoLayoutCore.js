@@ -2,27 +2,17 @@ import ELK from "elkjs/lib/elk.bundled.js";
 
 const DEFAULT_TABLE_WIDTH = 220;
 const PADDING = 64;
-const COL_GAP = 120;
+const COL_GAP = 125;
 const ROW_GAP = 56;
 const CLUSTER_GAP = 150;
 const MAX_CLUSTER_SIZE = 18;
-const AUDIT_COL_PATTERN =
-  /^(created|updated|deleted|modified|approved|assigned|verified|closed|archived|author)_(by|user_id|id)$/i;
+const COHESIVE_THRESHOLD = 22;
 
 const elk = new ELK();
 
 export function estimateTableHeight(table) {
   const fields = Array.isArray(table?.fields) ? table.fields : [];
   return 57 + fields.length * 37;
-}
-
-function tablePrefix(name) {
-  const parts = String(name || "")
-    .toLowerCase()
-    .split("_")
-    .filter(Boolean);
-  if (parts.length < 2) return "";
-  return parts[0].length >= 2 ? parts[0] : "";
 }
 
 function rectsOverlap(a, b, gap = 24) {
@@ -34,7 +24,21 @@ function rectsOverlap(a, b, gap = 24) {
   );
 }
 
-function packGrid(tableKeys, heightByKey, tableWidth, { colGap = 80, rowGap = 48, minCols = 2, maxCols = 5 } = {}) {
+function median(values) {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0
+    ? (sorted[mid - 1] + sorted[mid]) / 2
+    : sorted[mid];
+}
+
+function packGrid(
+  tableKeys,
+  heightByKey,
+  tableWidth,
+  { colGap = 80, rowGap = 48, minCols = 2, maxCols = 5 } = {},
+) {
   const positions = new Map();
   if (tableKeys.length === 0) return { positions, width: 0, height: 0 };
 
@@ -64,10 +68,78 @@ function packGrid(tableKeys, heightByKey, tableWidth, { colGap = 80, rowGap = 48
 }
 
 /**
- * Snap continuous 2D coordinates (from ELK stress) into clean DrawSQL-style
- * aligned vertical columns with zero overlaps and balanced vertical centering.
+ * Compute crossing + Manhattan-length score for a column ordering.
  */
-function snapToBalancedColumns(tableKeys, elkCoords, heightByKey, tableWidth) {
+function layoutCostForBuckets(buckets, undirectedAdj, heightByKey) {
+  const colOf = new Map();
+  const rowOf = new Map();
+  const yCenterOf = new Map();
+
+  const colHeights = buckets.map(
+    (b) => b.reduce((s, k) => s + (heightByKey.get(k) ?? 160) + ROW_GAP, 0) - ROW_GAP,
+  );
+  const maxH = Math.max(...colHeights, 0);
+
+  for (let c = 0; c < buckets.length; c++) {
+    let y = (maxH - colHeights[c]) / 2;
+    for (let r = 0; r < buckets[c].length; r++) {
+      const k = buckets[c][r];
+      const h = heightByKey.get(k) ?? 160;
+      colOf.set(k, c);
+      rowOf.set(k, r);
+      yCenterOf.set(k, y + h / 2);
+      y += h + ROW_GAP;
+    }
+  }
+
+  // Edge length cost (normalized) + adjacent-column crossing penalty
+  let lengthCost = 0;
+  let crossings = 0;
+  const pairEdges = [];
+  const seen = new Set();
+
+  for (const [u, nbs] of undirectedAdj.entries()) {
+    if (!colOf.has(u)) continue;
+    for (const [v, w] of nbs.entries()) {
+      if (!colOf.has(v)) continue;
+      const pk = u < v ? `${u}|${v}` : `${v}|${u}`;
+      if (seen.has(pk)) continue;
+      seen.add(pk);
+      const cu = colOf.get(u);
+      const cv = colOf.get(v);
+      const yu = yCenterOf.get(u);
+      const yv = yCenterOf.get(v);
+      lengthCost += w * (Math.abs(cu - cv) * 260 + Math.abs(yu - yv));
+      if (Math.abs(cu - cv) === 1) {
+        const leftKey = cu < cv ? u : v;
+        const rightKey = cu < cv ? v : u;
+        pairEdges.push({
+          lc: Math.min(cu, cv),
+          lr: rowOf.get(leftKey),
+          rr: rowOf.get(rightKey),
+        });
+      }
+    }
+  }
+
+  for (let i = 0; i < pairEdges.length; i++) {
+    for (let j = i + 1; j < pairEdges.length; j++) {
+      const a = pairEdges[i];
+      const b = pairEdges[j];
+      if (a.lc !== b.lc) continue;
+      if ((a.lr - b.lr) * (a.rr - b.rr) < 0) crossings += 1;
+    }
+  }
+
+  return crossings * 420 + lengthCost;
+}
+
+/**
+ * Snap continuous 2D coordinates (from ELK stress) into crisp aligned columns,
+ * then apply barycenter sweeps + adjacent-swap 2-opt refinement to minimize edge
+ * crossings and Manhattan edge lengths.
+ */
+function snapAndRefineColumns(tableKeys, elkCoords, internalEdges, heightByKey, tableWidth) {
   const positions = new Map();
   const n = tableKeys.length;
   if (n === 0) return { positions, width: 0, height: 0 };
@@ -77,21 +149,48 @@ function snapToBalancedColumns(tableKeys, elkCoords, heightByKey, tableWidth) {
     return { positions, width: tableWidth, height: heightByKey.get(k) ?? 160 };
   }
 
-  const cols = Math.max(2, Math.min(4, Math.ceil(Math.sqrt(n * 1.35))));
+  const keySet = new Set(tableKeys);
+  const undirectedAdj = new Map(tableKeys.map((k) => [k, new Map()]));
+  const topoScore = new Map(tableKeys.map((k) => [k, 0]));
+
+  for (const e of internalEdges) {
+    if (!keySet.has(e.parent) || !keySet.has(e.child) || e.parent === e.child) continue;
+    const w = e.weight ?? 1;
+    undirectedAdj.get(e.parent).set(e.child, (undirectedAdj.get(e.parent).get(e.child) ?? 0) + w);
+    undirectedAdj.get(e.child).set(e.parent, (undirectedAdj.get(e.child).get(e.parent) ?? 0) + w);
+    topoScore.set(e.child, topoScore.get(e.child) + 1);
+    topoScore.set(e.parent, topoScore.get(e.parent) - 1);
+  }
+
+  // Choose balanced column count (5 tables -> 3 cols, 15 tables -> 4 cols)
+  const cols =
+    n <= 3 ? n : Math.max(2, Math.min(4, Math.ceil(Math.sqrt(n * 1.35))));
+
+  // Combine ELK stress X with subtle parent->child topological bias
+  let minElkX = Infinity;
+  let maxElkX = -Infinity;
+  for (const k of tableKeys) {
+    const cx = elkCoords.get(k)?.x ?? 0;
+    minElkX = Math.min(minElkX, cx);
+    maxElkX = Math.max(maxElkX, cx);
+  }
+  const spanX = Math.max(1, maxElkX - minElkX);
+
   const sortedByX = [...tableKeys].sort((a, b) => {
-    const ca = elkCoords.get(a) ?? { x: 0, y: 0 };
-    const cb = elkCoords.get(b) ?? { x: 0, y: 0 };
-    return ca.x - cb.x || ca.y - cb.y;
+    const ax = ((elkCoords.get(a)?.x ?? 0) - minElkX) / spanX + (topoScore.get(a) ?? 0) * 0.04;
+    const bx = ((elkCoords.get(b)?.x ?? 0) - minElkX) / spanX + (topoScore.get(b) ?? 0) * 0.04;
+    if (Math.abs(ax - bx) > 1e-6) return ax - bx;
+    return (elkCoords.get(a)?.y ?? 0) - (elkCoords.get(b)?.y ?? 0);
   });
 
-  // Partition sorted tables into `cols` contiguous slices balancing height
+  // Partition sorted tables into `cols` height-balanced vertical columns
   const totalHeight = sortedByX.reduce(
     (sum, k) => sum + (heightByKey.get(k) ?? 160) + ROW_GAP,
     0,
   );
   const targetColHeight = totalHeight / cols;
 
-  const buckets = Array.from({ length: cols }, () => []);
+  const rawBuckets = Array.from({ length: cols }, () => []);
   let currentCol = 0;
   let currentColHeight = 0;
 
@@ -102,184 +201,230 @@ function snapToBalancedColumns(tableKeys, elkCoords, heightByKey, tableWidth) {
     const remainingCols = cols - currentCol;
     if (
       currentCol < cols - 1 &&
-      buckets[currentCol].length > 0 &&
+      rawBuckets[currentCol].length > 0 &&
       (currentColHeight + h * 0.55 > targetColHeight || remainingNodes <= remainingCols - 1)
     ) {
       currentCol += 1;
       currentColHeight = 0;
     }
-    buckets[currentCol].push(k);
+    rawBuckets[currentCol].push(k);
     currentColHeight += h;
   }
 
-  const nonEmptyBuckets = buckets.filter((b) => b.length > 0);
-  const colHeights = nonEmptyBuckets.map((bucket) => {
-    // Inside each column, sort vertically by ELK y coordinate
-    bucket.sort((a, b) => {
-      const ca = elkCoords.get(a) ?? { x: 0, y: 0 };
-      const cb = elkCoords.get(b) ?? { x: 0, y: 0 };
-      return ca.y - cb.y;
-    });
-    return (
-      bucket.reduce((sum, k) => sum + (heightByKey.get(k) ?? 160) + ROW_GAP, 0) -
-      ROW_GAP
+  const buckets = rawBuckets.filter((b) => b.length > 0);
+  for (const bucket of buckets) {
+    bucket.sort(
+      (a, b) => (elkCoords.get(a)?.y ?? 0) - (elkCoords.get(b)?.y ?? 0),
     );
-  });
+  }
 
+  // 4 passes of weighted barycenter sweeps across columns
+  for (let pass = 0; pass < 4; pass++) {
+    const forward = pass % 2 === 0;
+    const start = forward ? 1 : buckets.length - 2;
+    const end = forward ? buckets.length : -1;
+    const step = forward ? 1 : -1;
+
+    for (let c = start; c !== end; c += step) {
+      const refCol = buckets[c - step];
+      const refPos = new Map(refCol.map((k, idx) => [k, idx]));
+      const curIndex = new Map(buckets[c].map((k, idx) => [k, idx]));
+
+      buckets[c].sort((a, b) => {
+        const bary = (k) => {
+          const nbs = undirectedAdj.get(k);
+          let wSum = 0;
+          let pSum = 0;
+          if (nbs) {
+            for (const [nb, w] of nbs.entries()) {
+              if (refPos.has(nb)) {
+                pSum += refPos.get(nb) * w;
+                wSum += w;
+              }
+            }
+          }
+          if (wSum === 0) return curIndex.get(k) ?? 0;
+          return pSum / wSum;
+        };
+        return bary(a) - bary(b);
+      });
+    }
+  }
+
+  // Greedy adjacent-swap 2-opt refinement minimizing crossings + Manhattan length
+  let bestCost = layoutCostForBuckets(buckets, undirectedAdj, heightByKey);
+  for (let iter = 0; iter < 4; iter++) {
+    let improved = false;
+    for (let c = 0; c < buckets.length; c++) {
+      const bucket = buckets[c];
+      for (let i = 0; i < bucket.length - 1; i++) {
+        [bucket[i], bucket[i + 1]] = [bucket[i + 1], bucket[i]];
+        const candidateCost = layoutCostForBuckets(buckets, undirectedAdj, heightByKey);
+        if (candidateCost + 1 < bestCost) {
+          bestCost = candidateCost;
+          improved = true;
+        } else {
+          [bucket[i], bucket[i + 1]] = [bucket[i + 1], bucket[i]];
+        }
+      }
+    }
+    if (!improved) break;
+  }
+
+  const colHeights = buckets.map(
+    (b) => b.reduce((sum, k) => sum + (heightByKey.get(k) ?? 160) + ROW_GAP, 0) - ROW_GAP,
+  );
   const maxColHeight = Math.max(...colHeights, 0);
-  for (let c = 0; c < nonEmptyBuckets.length; c++) {
-    const bucket = nonEmptyBuckets[c];
+
+  for (let c = 0; c < buckets.length; c++) {
     const x = Math.round(c * (tableWidth + COL_GAP));
     let y = Math.round((maxColHeight - colHeights[c]) / 2);
-    for (const k of bucket) {
+    for (const k of buckets[c]) {
       positions.set(k, { x, y });
       y += Math.round((heightByKey.get(k) ?? 160) + ROW_GAP);
     }
   }
 
   const width =
-    nonEmptyBuckets.length * tableWidth +
-    Math.max(0, nonEmptyBuckets.length - 1) * COL_GAP;
+    buckets.length * tableWidth + Math.max(0, buckets.length - 1) * COL_GAP;
   return { positions, width, height: Math.max(0, Math.round(maxColHeight)) };
 }
 
-function detectSuperHubs(tableKeys, edges, relationships, tableByKey) {
+/**
+ * Purely topological super-hub detection (zero hardcoded table or column names).
+ */
+function detectSuperHubs(tableKeys, edges) {
   const inDegree = new Map();
+  const touched = new Set();
   for (const k of tableKeys) inDegree.set(k, 0);
   for (const e of edges) {
+    touched.add(e.parent);
+    touched.add(e.child);
     if (inDegree.has(e.parent)) {
-      inDegree.set(e.parent, inDegree.get(e.parent) + 1);
+      inDegree.set(e.parent, inDegree.get(e.parent) + (e.weight ?? 1));
     }
   }
 
-  const connectedCount = tableKeys.filter((k) =>
-    edges.some((e) => e.child === k || e.parent === k),
-  ).length;
-  const threshold = Math.max(12, Math.floor(connectedCount * 0.18));
+  const connectedCount = touched.size;
+  if (connectedCount <= COHESIVE_THRESHOLD) {
+    return { hubs: new Set(), businessEdges: edges };
+  }
+
+  const nonZeroDegrees = [...inDegree.values()].filter((d) => d > 0);
+  const med = Math.max(1, median(nonZeroDegrees));
+  const threshold = Math.max(12, Math.floor(connectedCount * 0.18), Math.ceil(med * 2.5));
 
   const hubs = new Set();
   for (const [k, deg] of inDegree.entries()) {
     if (deg >= threshold) hubs.add(k);
   }
 
-  // Filter business vs audit edges
-  const businessEdges = [];
-  for (const e of edges) {
-    if (hubs.has(e.parent) || hubs.has(e.child)) continue;
-    businessEdges.push(e);
-  }
-
-  // Identify edges referencing super-hubs via audit columns just for metadata
-  const hubRefCounts = new Map();
-  for (const rel of relationships) {
-    const p = String(rel.endTableId);
-    const c = String(rel.startTableId);
-    if (!hubs.has(p) || c === p) continue;
-    const childTable = tableByKey.get(c);
-    const field = childTable?.fields?.find(
-      (f) => String(f.id) === String(rel.startFieldId),
-    );
-    const isAudit = field && AUDIT_COL_PATTERN.test(String(field.name || ""));
-    const weight = isAudit ? 0.3 : 1.0;
-    hubRefCounts.set(c, (hubRefCounts.get(c) ?? 0) + weight);
-  }
-
-  return { hubs, businessEdges, hubRefCounts };
+  const businessEdges = edges.filter(
+    (e) => !hubs.has(e.parent) && !hubs.has(e.child),
+  );
+  return { hubs, businessEdges };
 }
 
-function splitOversizedCluster(keys, businessEdges, tableByKey) {
+/**
+ * Purely topological cluster splitting using BFS chunks over the FK graph.
+ */
+function splitOversizedCluster(keys, businessEdges) {
   if (keys.length <= MAX_CLUSTER_SIZE) return [keys];
+
   const keySet = new Set(keys);
-
-  // First try splitting by table prefix
-  const byPrefix = new Map();
-  for (const k of keys) {
-    const p = tablePrefix(tableByKey.get(k)?.name) || "_other";
-    if (!byPrefix.has(p)) byPrefix.set(p, []);
-    byPrefix.get(p).push(k);
+  const adj = new Map(keys.map((k) => [k, new Map()]));
+  for (const e of businessEdges) {
+    if (keySet.has(e.parent) && keySet.has(e.child)) {
+      adj.get(e.parent).set(e.child, (adj.get(e.parent).get(e.child) ?? 0) + (e.weight ?? 1));
+      adj.get(e.child).set(e.parent, (adj.get(e.child).get(e.parent) ?? 0) + (e.weight ?? 1));
+    }
   }
 
-  const subClusters = [];
-  const leftovers = [];
+  const visited = new Set();
+  const chunks = [];
+  const sortedSeeds = [...keys].sort(
+    (a, b) => (adj.get(b)?.size ?? 0) - (adj.get(a)?.size ?? 0),
+  );
 
-  for (const [, group] of [...byPrefix.entries()].sort((a, b) => b[1].length - a[1].length)) {
-    if (group.length >= 3 && group.length <= MAX_CLUSTER_SIZE) {
-      subClusters.push(group);
-    } else if (group.length > MAX_CLUSTER_SIZE) {
-      // Split large prefix group into balanced BFS chunks
-      const adj = new Map(group.map((k) => [k, []]));
-      for (const e of businessEdges) {
-        if (adj.has(e.child) && adj.has(e.parent)) {
-          adj.get(e.child).push(e.parent);
-          adj.get(e.parent).push(e.child);
+  for (const seed of sortedSeeds) {
+    if (visited.has(seed)) continue;
+    const chunk = [];
+    const frontier = [seed];
+    visited.add(seed);
+
+    while (frontier.length > 0 && chunk.length < 15) {
+      // Pick frontier node with strongest connection to current chunk
+      let bestIdx = 0;
+      let bestConn = -1;
+      for (let i = 0; i < frontier.length; i++) {
+        const cand = frontier[i];
+        let conn = 0;
+        for (const member of chunk) {
+          conn += adj.get(cand)?.get(member) ?? 0;
+        }
+        if (conn > bestConn) {
+          bestConn = conn;
+          bestIdx = i;
         }
       }
-      const visited = new Set();
-      for (const start of group) {
-        if (visited.has(start)) continue;
-        const chunk = [];
-        const q = [start];
-        visited.add(start);
-        while (q.length > 0 && chunk.length < 14) {
-          const u = q.shift();
-          chunk.push(u);
-          for (const v of adj.get(u) || []) {
-            if (!visited.has(v)) {
-              visited.add(v);
-              q.push(v);
-            }
-          }
+      const [u] = frontier.splice(bestIdx, 1);
+      chunk.push(u);
+
+      for (const v of adj.get(u)?.keys() ?? []) {
+        if (!visited.has(v)) {
+          visited.add(v);
+          frontier.push(v);
         }
-        subClusters.push(chunk);
       }
+    }
+    // Release any unpopped frontier nodes so subsequent chunks process them
+    for (const unpopped of frontier) {
+      visited.delete(unpopped);
+    }
+    chunks.push(chunk);
+  }
+
+  // Merge tiny remainder chunks (<= 2 nodes) into their most strongly connected neighbor chunk
+  const largeChunks = chunks.filter((c) => c.length > 2);
+  const tinyChunks = chunks.filter((c) => c.length <= 2);
+  for (const tiny of tinyChunks) {
+    if (largeChunks.length === 0) {
+      largeChunks.push(tiny);
+      continue;
+    }
+    let bestChunk = largeChunks[0];
+    let bestWeight = -1;
+    for (const ch of largeChunks) {
+      if (ch.length + tiny.length > MAX_CLUSTER_SIZE) continue;
+      let w = 0;
+      for (const t of tiny) {
+        for (const m of ch) {
+          w += adj.get(t)?.get(m) ?? 0;
+        }
+      }
+      if (w > bestWeight || (w === bestWeight && ch.length < bestChunk.length)) {
+        bestWeight = w;
+        bestChunk = ch;
+      }
+    }
+    if (bestChunk.length + tiny.length <= MAX_CLUSTER_SIZE) {
+      bestChunk.push(...tiny);
     } else {
-      leftovers.push(...group);
+      largeChunks.push(tiny);
     }
   }
 
-  if (leftovers.length > 0) {
-    // Chunk leftovers using connectivity BFS up to 14 tables each
-    const adj = new Map(leftovers.map((k) => [k, []]));
-    for (const e of businessEdges) {
-      if (adj.has(e.child) && adj.has(e.parent) && keySet.has(e.child)) {
-        adj.get(e.child).push(e.parent);
-        adj.get(e.parent).push(e.child);
-      }
-    }
-    const visited = new Set();
-    for (const start of leftovers) {
-      if (visited.has(start)) continue;
-      const chunk = [];
-      const q = [start];
-      visited.add(start);
-      while (q.length > 0 && chunk.length < 14) {
-        const u = q.shift();
-        chunk.push(u);
-        for (const v of adj.get(u) || []) {
-          if (!visited.has(v)) {
-            visited.add(v);
-            q.push(v);
-          }
-        }
-      }
-      if (chunk.length <= 2 && subClusters.length > 0) {
-        const smallest = subClusters.reduce((best, cur) =>
-          cur.length < best.length ? cur : best,
-        );
-        if (smallest.length + chunk.length <= MAX_CLUSTER_SIZE) {
-          smallest.push(...chunk);
-          continue;
-        }
-      }
-      subClusters.push(chunk);
-    }
-  }
-
-  return subClusters.filter((g) => g.length > 0);
+  return largeChunks;
 }
 
-function buildDomainClusters(nonHubKeys, businessEdges, tableByKey) {
+/**
+ * Purely graph-based community detection (edge multiplicity + shared-neighbor Jaccard similarity).
+ * No table names or column names are inspected for connected tables.
+ */
+function buildTopologyClusters(nonHubKeys, businessEdges, tableByKey) {
   const nonHubSet = new Set(nonHubKeys);
+  const hasEdge = new Set();
+  const nbrSets = new Map(nonHubKeys.map((k) => [k, new Set()]));
   const adj = new Map(nonHubKeys.map((k) => [k, new Map()]));
 
   const addWeight = (a, b, w) => {
@@ -288,52 +433,67 @@ function buildDomainClusters(nonHubKeys, businessEdges, tableByKey) {
     adj.get(b).set(a, (adj.get(b).get(a) ?? 0) + w);
   };
 
-  // Business FK affinity (strong)
   for (const e of businessEdges) {
-    if (nonHubSet.has(e.child) && nonHubSet.has(e.parent)) {
-      addWeight(e.child, e.parent, 4.0);
+    if (!nonHubSet.has(e.child) || !nonHubSet.has(e.parent)) continue;
+    hasEdge.add(e.child);
+    hasEdge.add(e.parent);
+    nbrSets.get(e.child).add(e.parent);
+    nbrSets.get(e.parent).add(e.child);
+    addWeight(e.child, e.parent, 3.0 * (e.weight ?? 1));
+  }
+
+  const connectedKeys = nonHubKeys.filter((k) => hasEdge.has(k));
+  const isolatedKeys = nonHubKeys.filter((k) => !hasEdge.has(k));
+
+  // Cohesive mode for small & medium schemas: keep entire connected graph in one clean 2D block
+  if (connectedKeys.length > 0 && connectedKeys.length <= COHESIVE_THRESHOLD) {
+    const isolatedClusters = [];
+    if (isolatedKeys.length > 0) {
+      isolatedKeys.sort((a, b) =>
+        String(tableByKey.get(a)?.name || "").localeCompare(
+          String(tableByKey.get(b)?.name || ""),
+        ),
+      );
+      isolatedClusters.push({ keys: isolatedKeys, kind: "isolated" });
     }
+    return {
+      domainClusters: [{ keys: connectedKeys, kind: "domain" }],
+      isolatedClusters,
+    };
   }
 
-  // Prefix affinity for connected tables + grouping isolated tables
-  const prefixGroups = new Map();
-  for (const k of nonHubKeys) {
-    const p = tablePrefix(tableByKey.get(k)?.name);
-    if (!p) continue;
-    if (!prefixGroups.has(p)) prefixGroups.set(p, []);
-    prefixGroups.get(p).push(k);
-  }
-
-  const hasBusinessEdge = new Set();
-  for (const e of businessEdges) {
-    hasBusinessEdge.add(e.child);
-    hasBusinessEdge.add(e.parent);
-  }
-
-  const connectedKeys = nonHubKeys.filter((k) => hasBusinessEdge.has(k));
-  const isolatedKeys = nonHubKeys.filter((k) => !hasBusinessEdge.has(k));
-
-  for (const [, group] of prefixGroups.entries()) {
-    if (group.length < 2 || group.length > 20) continue;
-    const connectedInGroup = group.filter((k) => hasBusinessEdge.has(k));
-    for (let i = 0; i < connectedInGroup.length; i++) {
-      for (let j = i + 1; j < connectedInGroup.length; j++) {
-        addWeight(connectedInGroup[i], connectedInGroup[j], 1.5);
+  // Add topological Jaccard shared-neighbor affinity so sibling tables sharing parents cluster together
+  for (let i = 0; i < connectedKeys.length; i++) {
+    const a = connectedKeys[i];
+    const na = nbrSets.get(a);
+    if (na.size === 0) continue;
+    for (let j = i + 1; j < connectedKeys.length; j++) {
+      const b = connectedKeys[j];
+      const nb = nbrSets.get(b);
+      if (nb.size === 0) continue;
+      let shared = 0;
+      for (const x of na) {
+        if (nb.has(x)) shared += 1;
+      }
+      if (shared > 0) {
+        const union = na.size + nb.size - shared;
+        const jaccard = shared / union;
+        if (jaccard >= 0.34) {
+          addWeight(a, b, jaccard * 2.5);
+        }
       }
     }
   }
 
-  // Deterministic Weighted Label Propagation on connected tables
+  // Weighted Label Propagation (purely topological)
   const labels = new Map(connectedKeys.map((k) => [k, k]));
-  const sortedConnected = [...connectedKeys].sort((a, b) =>
-    String(tableByKey.get(a)?.name || "").localeCompare(
-      String(tableByKey.get(b)?.name || ""),
-    ),
+  const ordered = [...connectedKeys].sort(
+    (a, b) => (nbrSets.get(b)?.size ?? 0) - (nbrSets.get(a)?.size ?? 0) || a.localeCompare(b),
   );
 
   for (let iter = 0; iter < 15; iter++) {
     let changed = false;
-    for (const k of sortedConnected) {
+    for (const k of ordered) {
       const neighbors = adj.get(k);
       if (!neighbors || neighbors.size === 0) continue;
       const weights = new Map();
@@ -342,11 +502,10 @@ function buildDomainClusters(nonHubKeys, businessEdges, tableByKey) {
         if (!lbl) continue;
         weights.set(lbl, (weights.get(lbl) ?? 0) + w);
       }
-      if (weights.size === 0) continue;
       let bestLabel = labels.get(k);
       let bestWeight = weights.get(bestLabel) ?? 0;
-      for (const [lbl, w] of [...weights.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-        if (w > bestWeight + 1e-6) {
+      for (const [lbl, w] of weights.entries()) {
+        if (w > bestWeight + 1e-6 || (Math.abs(w - bestWeight) <= 1e-6 && lbl < bestLabel)) {
           bestWeight = w;
           bestLabel = lbl;
         }
@@ -360,7 +519,7 @@ function buildDomainClusters(nonHubKeys, businessEdges, tableByKey) {
   }
 
   const rawClusters = new Map();
-  for (const k of sortedConnected) {
+  for (const k of ordered) {
     const lbl = labels.get(k);
     if (!rawClusters.has(lbl)) rawClusters.set(lbl, []);
     rawClusters.get(lbl).push(k);
@@ -368,49 +527,22 @@ function buildDomainClusters(nonHubKeys, businessEdges, tableByKey) {
 
   const domainClusters = [];
   for (const group of rawClusters.values()) {
-    const split = splitOversizedCluster(group, businessEdges, tableByKey);
-    for (const sub of split) {
+    for (const sub of splitOversizedCluster(group, businessEdges)) {
       domainClusters.push({ keys: sub, kind: "domain" });
     }
   }
 
-  // Group isolated tables by prefix, remaining singletons into compact misc batches
-  const isoByPrefix = new Map();
-  const isoSingletons = [];
-  for (const k of isolatedKeys.sort((a, b) =>
-    String(tableByKey.get(a)?.name || "").localeCompare(
-      String(tableByKey.get(b)?.name || ""),
-    ),
-  )) {
-    const p = tablePrefix(tableByKey.get(k)?.name);
-    if (p) {
-      if (!isoByPrefix.has(p)) isoByPrefix.set(p, []);
-      isoByPrefix.get(p).push(k);
-    } else {
-      isoSingletons.push(k);
-    }
-  }
-
+  // Pack 0-degree isolated tables in clean alphabetical batches of <= 12
   const isolatedClusters = [];
-  for (const [, group] of [...isoByPrefix.entries()].sort((a, b) => b[1].length - a[1].length)) {
-    if (group.length >= 2) {
-      for (let i = 0; i < group.length; i += 12) {
-        isolatedClusters.push({ keys: group.slice(i, i + 12), kind: "isolated" });
-      }
-    } else {
-      isoSingletons.push(group[0]);
-    }
-  }
-
-  if (isoSingletons.length > 0) {
-    isoSingletons.sort((a, b) =>
+  if (isolatedKeys.length > 0) {
+    isolatedKeys.sort((a, b) =>
       String(tableByKey.get(a)?.name || "").localeCompare(
         String(tableByKey.get(b)?.name || ""),
       ),
     );
-    for (let i = 0; i < isoSingletons.length; i += 12) {
+    for (let i = 0; i < isolatedKeys.length; i += 12) {
       isolatedClusters.push({
-        keys: isoSingletons.slice(i, i + 12),
+        keys: isolatedKeys.slice(i, i + 12),
         kind: "isolated",
       });
     }
@@ -419,18 +551,82 @@ function buildDomainClusters(nonHubKeys, businessEdges, tableByKey) {
   return { domainClusters, isolatedClusters };
 }
 
+/**
+ * Order domain clusters greedily by inter-cluster FK connectivity so tightly
+ * coupled blocks end up adjacent on the 2D skyline map.
+ */
+function orderClustersByConnectivity(clusters, allEdges) {
+  if (clusters.length <= 2) return clusters;
+
+  const clusterOfNode = new Map();
+  for (const c of clusters) {
+    for (const k of c.keys) clusterOfNode.set(k, c.id);
+  }
+
+  const crossWeight = new Map(clusters.map((c) => [c.id, new Map()]));
+  const totalCross = new Map(clusters.map((c) => [c.id, 0]));
+
+  for (const e of allEdges) {
+    const ca = clusterOfNode.get(e.parent);
+    const cb = clusterOfNode.get(e.child);
+    if (!ca || !cb || ca === cb) continue;
+    const w = e.weight ?? 1;
+    crossWeight.get(ca).set(cb, (crossWeight.get(ca).get(cb) ?? 0) + w);
+    crossWeight.get(cb).set(ca, (crossWeight.get(cb).get(ca) ?? 0) + w);
+    totalCross.set(ca, totalCross.get(ca) + w);
+    totalCross.set(cb, totalCross.get(cb) + w);
+  }
+
+  const primary = clusters.filter((c) => c.kind !== "isolated");
+  const isolated = clusters.filter((c) => c.kind === "isolated");
+
+  const remaining = [...primary];
+  const placed = [];
+
+  // Start with the most interconnected primary cluster (or hub cluster)
+  remaining.sort(
+    (a, b) =>
+      (totalCross.get(b.id) ?? 0) - (totalCross.get(a.id) ?? 0) ||
+      b.keys.length - a.keys.length,
+  );
+  if (remaining.length > 0) placed.push(remaining.shift());
+
+  while (remaining.length > 0) {
+    let bestIdx = 0;
+    let bestScore = -1;
+    for (let i = 0; i < remaining.length; i++) {
+      const cand = remaining[i];
+      let affinity = 0;
+      for (const p of placed) {
+        affinity += crossWeight.get(cand.id)?.get(p.id) ?? 0;
+      }
+      if (
+        affinity > bestScore ||
+        (affinity === bestScore && cand.keys.length > remaining[bestIdx].keys.length)
+      ) {
+        bestScore = affinity;
+        bestIdx = i;
+      }
+    }
+    placed.push(remaining.splice(bestIdx, 1)[0]);
+  }
+
+  return [...placed, ...isolated];
+}
+
 function packClusters2D(laidOutClusters) {
   if (laidOutClusters.length === 0) return { width: 0, height: 0, offsets: new Map() };
 
-  // Target wide ~1.55:1 aspect ratio without artificial width cap
   const totalArea = laidOutClusters.reduce(
     (sum, c) => sum + (c.width + CLUSTER_GAP) * (c.height + CLUSTER_GAP),
     0,
   );
   const maxClusterWidth = Math.max(...laidOutClusters.map((c) => c.width), 0);
-  const targetWidth = Math.max(maxClusterWidth, Math.sqrt(totalArea * 1.65));
+  const targetWidth = Math.max(
+    maxClusterWidth + CLUSTER_GAP,
+    Math.sqrt(totalArea * 1.65),
+  );
 
-  // Skyline packing: place each cluster at the lowest available horizontal slot within targetWidth
   const offsets = new Map();
   const skyline = [{ x: PADDING, width: Math.ceil(targetWidth), y: PADDING }];
   let maxX = PADDING;
@@ -442,7 +638,7 @@ function packClusters2D(laidOutClusters) {
     for (let i = 0; i < skyline.length; i++) {
       const startX = skyline[i].x;
       if (startX + cw > PADDING + targetWidth + 1) continue;
-      let spanEnd = startX + cw;
+      const spanEnd = startX + cw;
       let peakY = skyline[i].y;
       let j = i;
       while (j < skyline.length && skyline[j].x < spanEnd) {
@@ -466,12 +662,8 @@ function packClusters2D(laidOutClusters) {
         next.push(seg);
         continue;
       }
-      if (seg.x < sx) {
-        next.push({ x: seg.x, width: sx - seg.x, y: seg.y });
-      }
-      if (segEnd > ex) {
-        next.push({ x: ex, width: segEnd - ex, y: seg.y });
-      }
+      if (seg.x < sx) next.push({ x: seg.x, width: sx - seg.x, y: seg.y });
+      if (segEnd > ex) next.push({ x: ex, width: segEnd - ex, y: seg.y });
     }
     next.push({ x: sx, width: cw, y: newBottom });
     next.sort((a, b) => a.x - b.x);
@@ -488,9 +680,9 @@ function packClusters2D(laidOutClusters) {
 
   for (const cluster of laidOutClusters) {
     const slotW = Math.ceil(cluster.width + CLUSTER_GAP);
-    const slot = findSlot(Math.min(slotW, Math.ceil(targetWidth)));
+    const slot = findSlot(slotW);
     offsets.set(cluster.id, { x: Math.round(slot.x), y: Math.round(slot.y) });
-    updateSkyline(slot.x, Math.min(slotW, Math.ceil(targetWidth)), slot.y + cluster.height + CLUSTER_GAP);
+    updateSkyline(slot.x, slotW, slot.y + cluster.height + CLUSTER_GAP);
     maxX = Math.max(maxX, slot.x + cluster.width);
     maxY = Math.max(maxY, slot.y + cluster.height);
   }
@@ -551,7 +743,7 @@ export async function computeLayoutCore({
     };
   }
 
-  report(8, "Analyzing schema & detecting hubs...");
+  report(8, "Analyzing FK graph topology...");
 
   const tableByKey = new Map();
   const heightByKey = new Map();
@@ -571,27 +763,23 @@ export async function computeLayoutCore({
   const movableKeys = movableTables.map((t) => String(t.id));
   const movableSet = new Set(movableKeys);
 
-  // Deduplicated undirected/directed edges among movable tables
-  const allEdges = [];
-  const seenPairs = new Set();
+  // Deduplicated edges carrying exact FK multiplicity weight
+  const edgeMap = new Map();
   for (const rel of relationships) {
     const child = String(rel.startTableId);
     const parent = String(rel.endTableId);
     if (child === parent) continue;
     if (!movableSet.has(child) || !movableSet.has(parent)) continue;
     const pk = `${parent}->${child}`;
-    if (!seenPairs.has(pk)) {
-      seenPairs.add(pk);
-      allEdges.push({ id: `e_${allEdges.length}`, parent, child });
+    if (!edgeMap.has(pk)) {
+      edgeMap.set(pk, { id: `e_${edgeMap.size}`, parent, child, weight: 1 });
+    } else {
+      edgeMap.get(pk).weight += 1;
     }
   }
+  const allEdges = [...edgeMap.values()];
 
-  const { hubs, businessEdges } = detectSuperHubs(
-    movableKeys,
-    allEdges,
-    relationships,
-    tableByKey,
-  );
+  const { hubs, businessEdges } = detectSuperHubs(movableKeys, allEdges);
   const nonHubKeys = movableKeys.filter((k) => !hubs.has(k));
 
   const positions = new Map();
@@ -626,7 +814,7 @@ export async function computeLayoutCore({
           "elk.separateConnectedComponents": "true",
           "elk.spacing.componentComponent": "110",
           "elk.spacing.nodeNode": "56",
-          "elk.layered.spacing.nodeNodeBetweenLayers": "120",
+          "elk.layered.spacing.nodeNodeBetweenLayers": "125",
           "elk.padding": `[top=${PADDING},left=${PADDING},bottom=${PADDING},right=${PADDING}]`,
         },
         children: connectedNonHub.map((k) => ({
@@ -683,9 +871,9 @@ export async function computeLayoutCore({
       }
     }
   } else {
-    // SMART_2D — Wide DrawSQL-style domain-clustered layout
-    report(22, "Detecting domain clusters...");
-    const { domainClusters, isolatedClusters } = buildDomainClusters(
+    // SMART_2D — Schema-agnostic pure-topology wide 2D clustered layout
+    report(22, "Detecting graph communities...");
+    const { domainClusters, isolatedClusters } = buildTopologyClusters(
       nonHubKeys,
       businessEdges,
       tableByKey,
@@ -714,13 +902,14 @@ export async function computeLayoutCore({
 
       if (cluster.kind === "domain" && cluster.keys.length >= 2) {
         const keySet = new Set(cluster.keys);
-        const internalEdges = businessEdges
-          .filter((e) => keySet.has(e.parent) && keySet.has(e.child))
-          .map((e, idx) => ({
-            id: `ce_${ci}_${idx}`,
-            sources: [e.parent],
-            targets: [e.child],
-          }));
+        const internalEdges = businessEdges.filter(
+          (e) => keySet.has(e.parent) && keySet.has(e.child),
+        );
+        const elkEdges = internalEdges.map((e, idx) => ({
+          id: `ce_${ci}_${idx}`,
+          sources: [e.parent],
+          targets: [e.child],
+        }));
 
         let elkCoords = new Map();
         try {
@@ -736,25 +925,25 @@ export async function computeLayoutCore({
               width: tableWidth,
               height: heightByKey.get(k) ?? 160,
             })),
-            edges: internalEdges,
+            edges: elkEdges,
           });
           for (const ch of elkRes.children ?? []) {
             elkCoords.set(ch.id, { x: ch.x ?? 0, y: ch.y ?? 0 });
           }
         } catch {
-          // Fallback order if stress encounters disconnected cluster edge case
           cluster.keys.forEach((k, idx) =>
             elkCoords.set(k, { x: idx % 3, y: Math.floor(idx / 3) }),
           );
         }
 
-        const snapped = snapToBalancedColumns(
+        const refined = snapAndRefineColumns(
           cluster.keys,
           elkCoords,
+          internalEdges,
           heightByKey,
           tableWidth,
         );
-        laidOutClusters.push({ ...cluster, ...snapped });
+        laidOutClusters.push({ ...cluster, ...refined });
       } else {
         const grid = packGrid(cluster.keys, heightByKey, tableWidth, {
           colGap: cluster.kind === "hubs" ? 96 : 72,
@@ -767,12 +956,9 @@ export async function computeLayoutCore({
     }
 
     report(88, "Packing 2D workspace map...");
-    // Keep hubs + domain clusters in top widescreen zone, isolated clusters after
-    const primaryClusters = laidOutClusters.filter((c) => c.kind !== "isolated");
-    const isoLaidOut = laidOutClusters.filter((c) => c.kind === "isolated");
-    const orderedClusters = [...primaryClusters, ...isoLaidOut];
-
+    const orderedClusters = orderClustersByConnectivity(laidOutClusters, allEdges);
     const packed = packClusters2D(orderedClusters);
+
     for (const cluster of orderedClusters) {
       const offset = packed.offsets.get(cluster.id) ?? { x: PADDING, y: PADDING };
       for (const [key, relPos] of cluster.positions.entries()) {
