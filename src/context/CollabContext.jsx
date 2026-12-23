@@ -8,6 +8,7 @@ import {
 } from "react";
 import { nanoid } from "nanoid";
 import { CONNECTION_STATE, MESSAGE_TYPES } from "../collaboration/protocol";
+import { useAuth } from "./AuthContext";
 
 const COLORS = ["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#ea580c"];
 
@@ -36,7 +37,17 @@ function getIdentity() {
 export const CollabContext = createContext(null);
 
 export default function CollabContextProvider({ children }) {
+  const auth = useAuth();
   const identityRef = useRef(getIdentity());
+  if (auth?.user) {
+    const authName = (auth.user.name || auth.user.email || "").slice(0, 64);
+    if (authName && identityRef.current.displayName !== authName) {
+      identityRef.current = {
+        ...identityRef.current,
+        displayName: authName,
+      };
+    }
+  }
   const socketRef = useRef(null);
   const reconnectRef = useRef(null);
   const reconnectAttemptsRef = useRef(0);

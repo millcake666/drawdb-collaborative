@@ -1,5 +1,10 @@
 # Ignore node_modules
 node_modules
+**/node_modules
+.git
+mcp/__pycache__
+mcp/.venv
+.env.*
 
 # Ignore logs
 *.log

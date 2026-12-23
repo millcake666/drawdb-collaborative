@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
+import { authenticateWebSocketUpgrade } from "./auth.js";
 import {
   CLIENT_ID_PATTERN,
   DIAGRAM_ID_PATTERN,
@@ -18,7 +20,7 @@ function send(socket, message) {
   }
 }
 
-export function attachCollaborationServer(server, store) {
+export function attachCollaborationServer(server, store, config) {
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: MAX_MESSAGE_BYTES,
@@ -51,23 +53,89 @@ export function attachCollaborationServer(server, store) {
     });
   };
 
-  server.on("upgrade", (request, socket, head) => {
-    const url = new URL(request.url, "http://localhost");
-    const match = url.pathname.match(/^\/ws\/diagrams\/([^/]+)$/);
-    const diagramId = match?.[1];
-    if (
-      !diagramId ||
-      !DIAGRAM_ID_PATTERN.test(diagramId) ||
-      !store.get(diagramId)
-    ) {
-      socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
-      socket.destroy();
-      return;
-    }
-    wss.handleUpgrade(request, socket, head, (ws) => {
-      ws.diagramId = diagramId;
-      wss.emit("connection", ws, request);
+  const broadcastSnapshotUpdate = (diagram, actor = null) => {
+    if (!diagram?.id) return;
+    broadcast(diagram.id, {
+      type: MESSAGE_TYPES.OPERATION_APPLIED,
+      diagramId: diagram.id,
+      clientId: `api:${actor?.id || "system"}`,
+      operationId: crypto.randomUUID(),
+      version: diagram.version,
+      actor: actor
+        ? {
+            id: actor.id,
+            name: actor.name,
+            source: actor.source || "api",
+          }
+        : null,
+      operation: {
+        type: "snapshot.replace",
+        payload: {
+          name: diagram.name,
+          document: diagram.document,
+        },
+      },
     });
+  };
+
+  const closeRoom = (diagramId, code = 4404, reason = "Diagram deleted") => {
+    const room = rooms.get(diagramId);
+    if (!room) return;
+    for (const socket of room) {
+      try {
+        socket.close(code, reason);
+      } catch {
+        socket.terminate();
+      }
+    }
+    rooms.delete(diagramId);
+  };
+
+  server.on("upgrade", async (request, socket, head) => {
+    try {
+      const url = new URL(request.url, "http://localhost");
+      const match = url.pathname.match(/^\/ws\/diagrams\/([^/]+)$/);
+      const diagramId = match?.[1];
+      if (!diagramId || !DIAGRAM_ID_PATTERN.test(diagramId)) {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      const auth = await authenticateWebSocketUpgrade(request, store, config);
+      if (!auth) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      const diagram = await store.getDiagram(diagramId);
+      if (!diagram) {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      const allowed = await store.canAccessWorkspace(
+        auth.user,
+        diagram.workspace_id,
+      );
+      if (!allowed) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        ws.diagramId = diagramId;
+        ws.user = auth.user;
+        wss.emit("connection", ws, request);
+      });
+    } catch (error) {
+      console.error("[ws] upgrade error:", error.message);
+      socket.write("HTTP/1.1 500 Internal Server Error\r\n\r\n");
+      socket.destroy();
+    }
   });
 
   wss.on("connection", (socket) => {
@@ -79,7 +147,7 @@ export function attachCollaborationServer(server, store) {
       socket.isAlive = true;
     });
 
-    socket.on("message", (raw) => {
+    socket.on("message", async (raw) => {
       let message;
       try {
         message = JSON.parse(raw.toString());
@@ -98,210 +166,240 @@ export function attachCollaborationServer(server, store) {
         return;
       }
 
-      if (message.type === MESSAGE_TYPES.JOIN) {
-        if (!isValidParticipant(message.participant)) {
+      try {
+        if (message.type === MESSAGE_TYPES.JOIN) {
+          if (!isValidParticipant(message.participant)) {
+            send(socket, {
+              type: MESSAGE_TYPES.ERROR,
+              message: "Invalid participant",
+            });
+            return;
+          }
+          socket.participant = {
+            ...message.participant,
+            userId: socket.user.id,
+            displayName: (
+              socket.user.name ||
+              socket.user.email ||
+              message.participant.displayName
+            ).slice(0, 64),
+          };
+          const diagram = await store.getDiagram(diagramId);
+          if (!diagram) {
+            socket.close(4404, "Diagram deleted");
+            return;
+          }
+          send(socket, {
+            type: MESSAGE_TYPES.JOINED,
+            diagramId,
+            version: diagram.version,
+          });
+          if (message.lastVersion !== diagram.version) {
+            send(socket, {
+              type: MESSAGE_TYPES.SNAPSHOT,
+              diagramId,
+              ...diagram,
+            });
+          }
+          send(socket, {
+            type: MESSAGE_TYPES.TABLE_LOCK_STATE,
+            diagramId,
+            locks: tableLocks.list(diagramId),
+          });
+          broadcastPresence(diagramId);
+          return;
+        }
+
+        if (!socket.participant) {
           send(socket, {
             type: MESSAGE_TYPES.ERROR,
-            message: "Invalid participant",
+            message: "Join is required",
           });
           return;
         }
-        socket.participant = message.participant;
-        const diagram = store.get(diagramId);
-        send(socket, {
-          type: MESSAGE_TYPES.JOINED,
-          diagramId,
-          version: diagram.version,
-        });
-        if (message.lastVersion !== diagram.version) {
-          send(socket, { type: MESSAGE_TYPES.SNAPSHOT, diagramId, ...diagram });
-        }
-        send(socket, {
-          type: MESSAGE_TYPES.TABLE_LOCK_STATE,
-          diagramId,
-          locks: tableLocks.list(diagramId),
-        });
-        broadcastPresence(diagramId);
-        return;
-      }
 
-      if (!socket.participant) {
+        if (message.type === MESSAGE_TYPES.OPERATION) {
+          const valid =
+            CLIENT_ID_PATTERN.test(message.clientId || "") &&
+            message.clientId === socket.participant.clientId &&
+            CLIENT_ID_PATTERN.test(message.operationId || "") &&
+            Number.isInteger(message.baseVersion) &&
+            isPlainObject(message.operation) &&
+            message.operation.type === "snapshot.replace" &&
+            isPlainObject(message.operation.payload?.document);
+          if (!valid) {
+            send(socket, {
+              type: MESSAGE_TYPES.ERROR,
+              message: "Invalid operation",
+            });
+            return;
+          }
+          const result = await store.updateSnapshot({
+            id: diagramId,
+            name: message.operation.payload.name,
+            document: message.operation.payload.document,
+            baseVersion: message.baseVersion,
+            operationId: message.operationId,
+            userId: socket.user.id,
+          });
+          if (result.status === "not_found") {
+            socket.close(4404, "Diagram deleted");
+            return;
+          }
+          if (result.status === "conflict") {
+            send(socket, {
+              type: MESSAGE_TYPES.RESYNC_REQUIRED,
+              diagramId,
+              ...result.diagram,
+            });
+            return;
+          }
+          const applied = {
+            type: MESSAGE_TYPES.OPERATION_APPLIED,
+            diagramId,
+            clientId: message.clientId,
+            operationId: message.operationId,
+            version: result.diagram.version,
+            operation: {
+              type: "snapshot.replace",
+              payload: {
+                name: result.diagram.name,
+                document: result.diagram.document,
+              },
+            },
+          };
+          broadcast(diagramId, applied);
+          return;
+        }
+
+        if (message.type === MESSAGE_TYPES.OPERATION_PREVIEW) {
+          if (!isValidOperationPreview(message.operation)) {
+            send(socket, {
+              type: MESSAGE_TYPES.ERROR,
+              message: "Invalid operation preview",
+            });
+            return;
+          }
+          if (
+            !tableLocks.owns(
+              diagramId,
+              message.operation.payload.tableId ?? message.operation.payload.id,
+              socket.participant.clientId,
+            )
+          ) {
+            send(socket, {
+              type: MESSAGE_TYPES.ERROR,
+              message: "A table edit lock is required",
+            });
+            return;
+          }
+          broadcast(
+            diagramId,
+            {
+              type: MESSAGE_TYPES.OPERATION_PREVIEW,
+              diagramId,
+              clientId: socket.participant.clientId,
+              operation: message.operation,
+            },
+            socket,
+          );
+          return;
+        }
+
+        if (message.type === MESSAGE_TYPES.TABLE_LOCK_ACQUIRE) {
+          if (
+            !isValidEntityId(message.tableId) ||
+            !CLIENT_ID_PATTERN.test(message.requestId || "")
+          ) {
+            send(socket, {
+              type: MESSAGE_TYPES.ERROR,
+              message: "Invalid table lock request",
+            });
+            return;
+          }
+          const result = tableLocks.acquire(
+            diagramId,
+            message.tableId,
+            socket.participant,
+          );
+          send(socket, {
+            type: result.granted
+              ? MESSAGE_TYPES.TABLE_LOCK_GRANTED
+              : MESSAGE_TYPES.TABLE_LOCK_DENIED,
+            diagramId,
+            requestId: message.requestId,
+            lock: result.lock,
+          });
+          if (result.granted) broadcastTableLocks(diagramId);
+          return;
+        }
+
+        if (message.type === MESSAGE_TYPES.TABLE_LOCK_RENEW) {
+          if (
+            isValidEntityId(message.tableId) &&
+            Number.isInteger(message.token) &&
+            tableLocks.renew(
+              diagramId,
+              message.tableId,
+              socket.participant.clientId,
+              message.token,
+            )
+          ) {
+            broadcastTableLocks(diagramId);
+          }
+          return;
+        }
+
+        if (message.type === MESSAGE_TYPES.TABLE_LOCK_RELEASE) {
+          if (
+            isValidEntityId(message.tableId) &&
+            Number.isInteger(message.token) &&
+            tableLocks.release(
+              diagramId,
+              message.tableId,
+              socket.participant.clientId,
+              message.token,
+            )
+          ) {
+            broadcastTableLocks(diagramId);
+          }
+          return;
+        }
+
+        if (message.type === MESSAGE_TYPES.CURSOR) {
+          const { x, y, selected } = message;
+          if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+          broadcast(
+            diagramId,
+            {
+              type: MESSAGE_TYPES.CURSOR,
+              diagramId,
+              clientId: socket.participant.clientId,
+              x,
+              y,
+              selected: typeof selected === "string" ? selected : null,
+            },
+            socket,
+          );
+          return;
+        }
+
+        if (message.type === MESSAGE_TYPES.PING) {
+          send(socket, { type: MESSAGE_TYPES.PONG, diagramId });
+          return;
+        }
+
         send(socket, {
           type: MESSAGE_TYPES.ERROR,
-          message: "Join is required",
+          message: "Unsupported message type",
         });
-        return;
-      }
-
-      if (message.type === MESSAGE_TYPES.OPERATION) {
-        const valid =
-          CLIENT_ID_PATTERN.test(message.clientId || "") &&
-          message.clientId === socket.participant.clientId &&
-          CLIENT_ID_PATTERN.test(message.operationId || "") &&
-          Number.isInteger(message.baseVersion) &&
-          isPlainObject(message.operation) &&
-          message.operation.type === "snapshot.replace" &&
-          isPlainObject(message.operation.payload?.document);
-        if (!valid) {
-          send(socket, {
-            type: MESSAGE_TYPES.ERROR,
-            message: "Invalid operation",
-          });
-          return;
-        }
-        const result = store.updateSnapshot({
-          id: diagramId,
-          name: message.operation.payload.name,
-          document: message.operation.payload.document,
-          baseVersion: message.baseVersion,
-          operationId: message.operationId,
-        });
-        if (result.status === "conflict") {
-          send(socket, {
-            type: MESSAGE_TYPES.RESYNC_REQUIRED,
-            diagramId,
-            ...result.diagram,
-          });
-          return;
-        }
-        const applied = {
-          type: MESSAGE_TYPES.OPERATION_APPLIED,
-          diagramId,
-          clientId: message.clientId,
-          operationId: message.operationId,
-          version: result.diagram.version,
-          operation: {
-            type: "snapshot.replace",
-            payload: {
-              name: result.diagram.name,
-              document: result.diagram.document,
-            },
-          },
-        };
-        broadcast(diagramId, applied);
-        return;
-      }
-
-      if (message.type === MESSAGE_TYPES.OPERATION_PREVIEW) {
-        if (!isValidOperationPreview(message.operation)) {
-          send(socket, {
-            type: MESSAGE_TYPES.ERROR,
-            message: "Invalid operation preview",
-          });
-          return;
-        }
-        if (
-          !tableLocks.owns(
-            diagramId,
-            message.operation.payload.tableId ?? message.operation.payload.id,
-            socket.participant.clientId,
-          )
-        ) {
-          send(socket, {
-            type: MESSAGE_TYPES.ERROR,
-            message: "A table edit lock is required",
-          });
-          return;
-        }
-        broadcast(
-          diagramId,
-          {
-            type: MESSAGE_TYPES.OPERATION_PREVIEW,
-            diagramId,
-            clientId: socket.participant.clientId,
-            operation: message.operation,
-          },
-          socket,
-        );
-        return;
-      }
-
-      if (message.type === MESSAGE_TYPES.TABLE_LOCK_ACQUIRE) {
-        if (
-          !isValidEntityId(message.tableId) ||
-          !CLIENT_ID_PATTERN.test(message.requestId || "")
-        ) {
-          send(socket, {
-            type: MESSAGE_TYPES.ERROR,
-            message: "Invalid table lock request",
-          });
-          return;
-        }
-        const result = tableLocks.acquire(
-          diagramId,
-          message.tableId,
-          socket.participant,
-        );
+      } catch (error) {
+        console.error("[ws] message error:", error.message);
         send(socket, {
-          type: result.granted
-            ? MESSAGE_TYPES.TABLE_LOCK_GRANTED
-            : MESSAGE_TYPES.TABLE_LOCK_DENIED,
-          diagramId,
-          requestId: message.requestId,
-          lock: result.lock,
+          type: MESSAGE_TYPES.ERROR,
+          message: "Internal server error",
         });
-        if (result.granted) broadcastTableLocks(diagramId);
-        return;
       }
-
-      if (message.type === MESSAGE_TYPES.TABLE_LOCK_RENEW) {
-        if (
-          isValidEntityId(message.tableId) &&
-          Number.isInteger(message.token) &&
-          tableLocks.renew(
-            diagramId,
-            message.tableId,
-            socket.participant.clientId,
-            message.token,
-          )
-        ) {
-          broadcastTableLocks(diagramId);
-        }
-        return;
-      }
-
-      if (message.type === MESSAGE_TYPES.TABLE_LOCK_RELEASE) {
-        if (
-          isValidEntityId(message.tableId) &&
-          Number.isInteger(message.token) &&
-          tableLocks.release(
-            diagramId,
-            message.tableId,
-            socket.participant.clientId,
-            message.token,
-          )
-        ) {
-          broadcastTableLocks(diagramId);
-        }
-        return;
-      }
-
-      if (message.type === MESSAGE_TYPES.CURSOR) {
-        const { x, y, selected } = message;
-        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-        broadcast(
-          diagramId,
-          {
-            type: MESSAGE_TYPES.CURSOR,
-            diagramId,
-            clientId: socket.participant.clientId,
-            x,
-            y,
-            selected: typeof selected === "string" ? selected : null,
-          },
-          socket,
-        );
-        return;
-      }
-
-      if (message.type === MESSAGE_TYPES.PING) {
-        send(socket, { type: MESSAGE_TYPES.PONG, diagramId });
-        return;
-      }
-      send(socket, {
-        type: MESSAGE_TYPES.ERROR,
-        message: "Unsupported message type",
-      });
     });
 
     socket.on("close", () => {
@@ -329,13 +427,23 @@ export function attachCollaborationServer(server, store) {
     }
   }, 30_000);
   heartbeat.unref();
+
   const lockSweep = setInterval(() => {
     for (const diagramId of tableLocks.sweep()) {
       broadcastTableLocks(diagramId);
     }
   }, 2_000);
   lockSweep.unref();
+
   wss.on("close", () => clearInterval(heartbeat));
   wss.on("close", () => clearInterval(lockSweep));
-  return wss;
+
+  return {
+    wss,
+    broadcastSnapshotUpdate,
+    closeRoom,
+    roomSize(diagramId) {
+      return rooms.get(diagramId)?.size ?? 0;
+    },
+  };
 }

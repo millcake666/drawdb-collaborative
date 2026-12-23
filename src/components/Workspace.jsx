@@ -29,7 +29,7 @@ import { IconAlertTriangle } from "@douyinfe/semi-icons";
 import { useTranslation } from "react-i18next";
 import { databases } from "../data/databases";
 import { isRtl } from "../i18n/utils/rtl";
-import { useMatch, useParams } from "react-router-dom";
+import { useMatch, useParams, useSearchParams } from "react-router-dom";
 
 export const IdContext = createContext({
   gistId: "",
@@ -51,6 +51,9 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
   const [showSelectDbModal, setShowSelectDbModal] = useState(false);
   const [showRestoreModal, setShowRestoreModal] = useState(false);
   const [selectedDb, setSelectedDb] = useState("");
+  const [loadError, setLoadError] = useState(null);
+  const [searchParams] = useSearchParams();
+  const requestedWorkspaceId = searchParams.get("workspaceId") || undefined;
 
   const pendingNewIdRef = useRef(null);
   const loadedIdRef = useRef(null);
@@ -161,6 +164,7 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
       if (isNew) {
         const created = await diagramApi.create({
           id: targetId,
+          workspaceId: requestedWorkspaceId,
           name: title,
           document: buildDocument(),
         });
@@ -195,6 +199,7 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
     sendSnapshot,
     versionRef,
     applyDiagramState,
+    requestedWorkspaceId,
   ]);
 
   const load = useCallback(async () => {
@@ -219,6 +224,7 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
 
     const loadDiagram = async (id) => {
       try {
+        setLoadError(null);
         const diagram = await diagramApi.get(id);
         setLayout((prev) => ({ ...prev, readOnly: false }));
         applyDiagramState(diagram);
@@ -242,6 +248,7 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
         });
       } catch (error) {
         console.warn("diagram load failed:", error);
+        setLoadError(error);
         setSaveState(State.FAILED_TO_LOAD);
       }
     };
@@ -365,6 +372,31 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
 
     load();
   }, [load]);
+
+  if (loadError) {
+    return (
+      <div className="h-screen w-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 px-4">
+        <div className="max-w-md w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-8 text-center space-y-4">
+          <IconAlertTriangle className="text-amber-500 mx-auto" size="extra-large" />
+          <h2 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">
+            {loadError.status === 403
+              ? "Access denied"
+              : loadError.status === 404
+                ? "Diagram not found"
+                : "Failed to load diagram"}
+          </h2>
+          <p className="text-sm text-zinc-500">
+            {loadError.status === 403
+              ? "You do not have access to this diagram's workspace."
+              : loadError.message || "Please try again or return to your workspaces."}
+          </p>
+          <Button type="primary" theme="solid" onClick={() => navigate("/")}>
+            Back to Workspaces
+          </Button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="h-full flex flex-col overflow-hidden theme">

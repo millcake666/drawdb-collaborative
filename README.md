@@ -1,129 +1,84 @@
-<div align="center">
-  <sup>Special thanks to:</sup>
-  <br>
-  <a href="https://www.warp.dev/drawdb/" target="_blank">
-    <img alt="Warp sponsorship" width="280" src="https://github.com/user-attachments/assets/c7f141e7-9751-407d-bb0e-d6f2c487b34f">
-    <br>
-    <b>Next-gen AI-powered intelligent terminal for all platforms</b>
-  </a>
-</div>
+# drawDB Collaborative (Self-Hosted Edition)
 
-<br/>
-<br/>
+Self-hosted multi-container fork of `yms2772/drawdb-collaborative` with:
 
-<div align="center">
-    <img width="64" alt="drawDB logo" src="./src/assets/icon-dark.png">
-    <h1>drawDB Collaborative</h1>
-</div>
+- **Separated containers:** `postgres`, `backend` (Node.js ESM + Express + WebSocket), `frontend` (React/Vite + Nginx reverse proxy), and `mcp` (lightweight Python FastMCP server).
+- **PostgreSQL storage:** Replaces SQLite with `pg` (`JSONB` documents, transactional optimistic locking, `applied_operations` idempotency).
+- **Live collaboration + REST/MCP broadcast:** Updates made via `PUT /api/diagrams/:id` or MCP tools broadcast `operation_applied` over WebSocket (`/ws/diagrams/:id`) in real time to all open browser tabs.
+- **Authentication:** Local email + password (scrypt + HttpOnly JWT cookies with silent refresh), corporate **Keycloak OIDC** (Authorization Code + PKCE S256), and personal **API keys** (`ddb_...`).
+- **RBAC & Workspaces:**
+  - `admin`: manages users, sees all workspaces, creates/edits/deletes workspaces, assigns/removes workspace members.
+  - `user`: accesses assigned workspaces and collaborates on diagrams inside them.
+- **Python MCP Server (`mcp/`):** Read & write diagrams, tables, relationships, and export SQL DDL from AI agents.
 
-<h3 align="center">A self-hosted, real-time collaborative database schema editor.</h3>
-
-<div align="center" style="margin-bottom:12px;">
-    <a href="https://github.com/yms2772/drawdb-collaborative" style="display: flex; align-items: center;">
-        <img src="https://img.shields.io/badge/Source-GitHub-grey?logo=github" alt="Source code"/>
-    </a>
-    <a href="./LICENSE" style="display: flex; align-items: center;">
-        <img src="https://img.shields.io/badge/License-AGPL--3.0-blue" alt="AGPL-3.0 license"/>
-    </a>
-</div>
-
-<h3 align="center"><img width="700" style="border-radius:5px;" alt="drawDB screenshot demo" src="drawdb.png"></h3>
-
-drawDB Collaborative is an unofficial fork of
-[drawDB](https://github.com/drawdb-io/drawdb). It adds centralized SQLite
-storage and real-time WebSocket collaboration while retaining drawDB's
-browser-based ERD editing and SQL import/export features.
-
-This fork is independently maintained and is not affiliated with or endorsed
-by the original drawDB maintainers.
-
-Key additions include:
-
-- Centralized diagram storage backed by SQLite
-- Real-time table movement and editing between participants
-- Participant presence and viewport-aware collaborative cursors
-- Optimistic version checks that prevent stale clients from overwriting changes
-- A single-container setup for the frontend, API, WebSocket server, and storage
-
-## Getting Started
-
-### Local Development
+## Quick Start
 
 ```bash
-git clone https://github.com/yms2772/drawdb-collaborative.git
-cd drawdb-collaborative
-npm install
-npm run dev
+cp .env.example .env
+# Edit .env (set JWT_SECRET, BOOTSTRAP_ADMIN_EMAIL, BOOTSTRAP_ADMIN_PASSWORD)
+docker compose up -d --build
 ```
 
-This starts both the Vite frontend on port `5173` and the API/WebSocket server
-on port `3000`. Use `npm run dev:client` or `npm run dev:server` when only one
-side is needed.
+Services:
 
-### Build
+| Service | Default URL | Description |
+| --- | --- | --- |
+| Frontend (Nginx) | `http://localhost:3000` | Web UI, `/api/` and `/ws/` reverse proxy |
+| MCP Server | `http://localhost:8090/mcp` | Streamable HTTP MCP endpoint (`/health` for healthcheck) |
+| PostgreSQL | `127.0.0.1:5433` | Database (`drawdb`) |
+
+Default `.env.example` bootstrap admin: `admin@local.dev` / `admin12345`.
+
+## Corporate Keycloak SSO
+
+Set in `.env`:
+
+```env
+OIDC_ENABLED=true
+OIDC_PROVIDER_NAME=Keycloak
+OIDC_ISSUER_URL=https://keycloak.yourcompany.com/realms/your-realm
+# Optional if backend reaches Keycloak via internal Docker/cluster URL:
+# OIDC_DISCOVERY_URL=http://keycloak:8080/realms/your-realm
+OIDC_CLIENT_ID=drawdb
+OIDC_CLIENT_SECRET=your-client-secret
+OIDC_REDIRECT_URI=http://localhost:3000/api/auth/oidc/callback
+OIDC_SCOPES=openid profile email
+OIDC_ADMIN_GROUPS=admins,drawdb-admins
+OIDC_GROUPS_CLAIM=groups
+OIDC_AUTO_PROVISION=true
+OIDC_SYNC_ROLES=false
+```
+
+To test Keycloak locally:
 
 ```bash
-git clone https://github.com/yms2772/drawdb-collaborative.git
-cd drawdb-collaborative
-npm install
-npm run build
+docker compose -f compose.oidc.yml up -d
+# Then enable OIDC in .env with:
+# OIDC_ISSUER_URL=http://localhost:8080/realms/drawdb
+# OIDC_DISCOVERY_URL=http://keycloak:8080/realms/drawdb
+# OIDC_CLIENT_SECRET=drawdb-dev-secret
 ```
 
-### Docker Build
+Test SSO accounts in the imported realm:
+- `sso-admin@local.dev` / `admin12345` (group `admins` -> drawDB `admin`)
+- `sso-user@local.dev` / `user12345` (group `users` -> drawDB `user`)
 
-```bash
-docker compose up --build
+## MCP Setup (AI Agents)
+
+1. Open **API Keys & MCP** in the sidebar and generate a `ddb_...` key.
+2. Add to your MCP client config (Claude Code, Cursor, Antigravity):
+
+```json
+{
+  "mcpServers": {
+    "drawdb": {
+      "url": "http://localhost:8090/mcp",
+      "headers": {
+        "Authorization": "Bearer ddb_your_api_key_here"
+      }
+    }
+  }
+}
 ```
 
-Open `http://localhost:3000`. The single application container serves the
-frontend, diagram API, WebSocket collaboration endpoint, and SQLite storage.
-The Compose configuration persists the database in the `drawdb-data` volume.
-
-### Collaborative self-hosting
-
-Diagrams are stored centrally in SQLite; IndexedDB is not used for diagram
-storage. `DATABASE_PATH` controls the database location and defaults to
-`./data/drawdb.sqlite` outside the container. Diagram URLs use
-`/diagrams/:diagramId`, and everyone opening the same URL joins the same live
-session automatically.
-
-The application exposes:
-
-- `GET|POST /api/diagrams`
-- `GET|PUT|DELETE /api/diagrams/:diagramId`
-- `/ws/diagrams/:diagramId` (WebSocket)
-
-Snapshot saves are debounced and guarded by an optimistic version. Stale
-clients receive the current snapshot instead of silently overwriting it.
-Reconnects send the last known version and converge on the server snapshot.
-
-When running behind a reverse proxy, forward `X-Forwarded-For` and
-`X-Forwarded-Proto`, and allow WebSocket `Upgrade`/`Connection` headers on the
-`/ws` path. The browser derives `ws://` or `wss://` from the current origin, so
-no public hostname or `localhost` value is required in production.
-
-## Contributing
-
-Please see [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
-
-## License and source availability
-
-This project is distributed under the
-[GNU Affero General Public License v3.0](LICENSE). It is based on
-[drawDB](https://github.com/drawdb-io/drawdb), which is also distributed under
-the GNU AGPL v3.0.
-
-If you interact with a deployed, modified version of this application over a
-network, you are entitled to receive the Corresponding Source for that version
-under section 13 of the GNU AGPL. The source for this version is available at:
-
-https://github.com/yms2772/drawdb-collaborative
-
-Copyright and attribution notices from the original project are retained. See
-the repository history for changes made by this fork.
-
-## Upstream project
-
-- Original source: [drawdb-io/drawdb](https://github.com/drawdb-io/drawdb)
-- Original project website: [drawdb.app](https://drawdb.app/)
-- Upstream community: [Discord](https://discord.gg/BrjZgNrmR6)
+Available MCP tools: `list_workspaces`, `list_diagrams`, `get_diagram`, `get_diagram_summary`, `create_diagram`, `update_diagram_document`, `upsert_table`, `delete_table`, `add_relationship`, `delete_relationship`, `export_diagram_sql`, `delete_diagram`.

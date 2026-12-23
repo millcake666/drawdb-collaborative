@@ -1,0 +1,22 @@
+services:
+  keycloak:
+    image: ${KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:24.0.5}
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:-admin}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      KC_HOSTNAME: localhost
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HOSTNAME_STRICT: "false"
+    ports:
+      - "${KEYCLOAK_PORT:-8080}:8080"
+    volumes:
+      - ./oidc/keycloak/realm-drawdb.json:/opt/keycloak/data/import/realm-drawdb.json:ro
+    networks:
+      - drawdb-network
+    restart: unless-stopped
+
+networks:
+  drawdb-network:
+    name: drawdb-network
+    external: true

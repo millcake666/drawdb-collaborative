@@ -1,0 +1,19 @@
+{
+  "name": "drawdb-server",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js",
+    "check": "node --check index.js && node --check config.js && node --check database.js && node --check auth.js && node --check oidc.js && node --check websocket.js && node --check protocol.js && node --check tableLocks.js"
+  },
+  "dependencies": {
+    "cookie-parser": "^1.4.7",
+    "express": "^5.2.1",
+    "jose": "^5.9.6",
+    "nanoid": "^5.1.5",
+    "pg": "^8.13.3",
+    "ws": "^8.21.1"
+  }
+}

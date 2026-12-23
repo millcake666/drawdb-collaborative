@@ -1,15 +1,111 @@
 services:
-  drawdb:
-    build: .
-    image: drawdb-collaborative
+  postgres:
+    image: postgres:16-alpine
     restart: unless-stopped
-    ports:
-      - "3000:3000"
     environment:
-      PORT: 3000
-      DATABASE_PATH: /data/drawdb.sqlite
+      POSTGRES_DB: ${POSTGRES_DB:-drawdb}
+      POSTGRES_USER: ${POSTGRES_USER:-drawdb}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-drawdb}
     volumes:
-      - drawdb-data:/data
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-drawdb} -d ${POSTGRES_DB:-drawdb}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - drawdb-network
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    restart: unless-stopped
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-drawdb}:${POSTGRES_PASSWORD:-drawdb}@postgres:5432/${POSTGRES_DB:-drawdb}
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      JWT_SECRET: ${JWT_SECRET:-change-me-in-production-drawdb-secret}
+      API_KEY_PEPPER: ${API_KEY_PEPPER:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      TRUST_PROXY: ${TRUST_PROXY:-true}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      BOOTSTRAP_ADMIN_NAME: ${BOOTSTRAP_ADMIN_NAME:-Admin}
+      OIDC_ENABLED: ${OIDC_ENABLED:-}
+      OIDC_PROVIDER_NAME: ${OIDC_PROVIDER_NAME:-Keycloak}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
+      OIDC_DISCOVERY_URL: ${OIDC_DISCOVERY_URL:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-}
+      OIDC_SCOPES: ${OIDC_SCOPES:-openid profile email}
+      OIDC_ADMIN_GROUPS: ${OIDC_ADMIN_GROUPS:-admins}
+      OIDC_GROUPS_CLAIM: ${OIDC_GROUPS_CLAIM:-groups}
+      OIDC_AUTO_PROVISION: ${OIDC_AUTO_PROVISION:-true}
+      OIDC_SYNC_ROLES: ${OIDC_SYNC_ROLES:-false}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - drawdb-network
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      BACKEND_URL: backend:3000
+    ports:
+      - "${APP_PORT:-3000}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:8080/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - drawdb-network
+
+  mcp:
+    build:
+      context: .
+      dockerfile: mcp/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      DRAWDB_API_URL: http://backend:3000
+      DRAWDB_API_KEY: ${DRAWDB_API_KEY:-}
+      MCP_PORT: 8000
+      MCP_TRANSPORT: streamable-http
+    ports:
+      - "${MCP_PORT:-8090}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - drawdb-network
+
+networks:
+  drawdb-network:
+    name: drawdb-network
+    driver: bridge
 
 volumes:
-  drawdb-data:
+  postgres-data:
