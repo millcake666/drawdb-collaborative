@@ -14,6 +14,7 @@ export const AuthContext = createContext(null);
 
 export const DEFAULT_AUTO_LAYOUT_PREFS = {
   mode: "SMART_2D",
+  spacingPercent: 100,
   avoidLabelCollisions: true,
   reorderFields: false,
   freezeTop: ["id"],
@@ -22,10 +23,15 @@ export const DEFAULT_AUTO_LAYOUT_PREFS = {
 
 function mergeAutoLayoutPrefs(raw) {
   if (!raw || typeof raw !== "object") return { ...DEFAULT_AUTO_LAYOUT_PREFS };
+  const parsedSpacing = Number(raw.spacingPercent);
+  const spacingPercent = Number.isFinite(parsedSpacing)
+    ? Math.round(Math.min(500, Math.max(5, parsedSpacing)))
+    : DEFAULT_AUTO_LAYOUT_PREFS.spacingPercent;
   return {
     mode: ["SMART_2D", "RIGHT", "DOWN"].includes(raw.mode)
       ? raw.mode
       : DEFAULT_AUTO_LAYOUT_PREFS.mode,
+    spacingPercent,
     avoidLabelCollisions:
       typeof raw.avoidLabelCollisions === "boolean"
         ? raw.avoidLabelCollisions

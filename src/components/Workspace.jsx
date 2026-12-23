@@ -500,6 +500,7 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
             tableWidth: settings.tableWidth,
             showComments: settings.showComments,
             mode,
+            spacingPercent: resolvedOpts.spacingPercent,
             respectLocked: true,
             avoidLabelCollisions: resolvedOpts.avoidLabelCollisions,
             reorderFields: resolvedOpts.reorderFields,

@@ -263,6 +263,12 @@ export async function createApplication({
     return out;
   };
 
+  const sanitizeSpacingPercent = (raw, fallback) => {
+    const num = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.round(Math.min(500, Math.max(5, num)));
+  };
+
   app.get("/api/auth/preferences", requireAuth, (req, res) => {
     res.json({ preferences: req.user.preferences || {} });
   });
@@ -286,6 +292,10 @@ export async function createApplication({
             : allowedModes.includes(prevLayout.mode)
               ? prevLayout.mode
               : "SMART_2D",
+          spacingPercent: sanitizeSpacingPercent(
+            incoming.spacingPercent,
+            sanitizeSpacingPercent(prevLayout.spacingPercent, 100),
+          ),
           avoidLabelCollisions:
             typeof incoming.avoidLabelCollisions === "boolean"
               ? incoming.avoidLabelCollisions

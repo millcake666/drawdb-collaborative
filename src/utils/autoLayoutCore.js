@@ -70,13 +70,13 @@ function packGrid(
 /**
  * Compute crossing + Manhattan-length score for a column ordering.
  */
-function layoutCostForBuckets(buckets, undirectedAdj, heightByKey) {
+function layoutCostForBuckets(buckets, undirectedAdj, heightByKey, rowGap = ROW_GAP) {
   const colOf = new Map();
   const rowOf = new Map();
   const yCenterOf = new Map();
 
   const colHeights = buckets.map(
-    (b) => b.reduce((s, k) => s + (heightByKey.get(k) ?? 160) + ROW_GAP, 0) - ROW_GAP,
+    (b) => b.reduce((s, k) => s + (heightByKey.get(k) ?? 160) + rowGap, 0) - rowGap,
   );
   const maxH = Math.max(...colHeights, 0);
 
@@ -88,7 +88,7 @@ function layoutCostForBuckets(buckets, undirectedAdj, heightByKey) {
       colOf.set(k, c);
       rowOf.set(k, r);
       yCenterOf.set(k, y + h / 2);
-      y += h + ROW_GAP;
+      y += h + rowGap;
     }
   }
 
@@ -319,14 +319,14 @@ function snapAndRefineColumns(
   }
 
   // Greedy adjacent-swap 2-opt refinement minimizing crossings + Manhattan length
-  let bestCost = layoutCostForBuckets(buckets, undirectedAdj, heightByKey);
+  let bestCost = layoutCostForBuckets(buckets, undirectedAdj, heightByKey, rowGap);
   for (let iter = 0; iter < 4; iter++) {
     let improved = false;
     for (let c = 0; c < buckets.length; c++) {
       const bucket = buckets[c];
       for (let i = 0; i < bucket.length - 1; i++) {
         [bucket[i], bucket[i + 1]] = [bucket[i + 1], bucket[i]];
-        const candidateCost = layoutCostForBuckets(buckets, undirectedAdj, heightByKey);
+        const candidateCost = layoutCostForBuckets(buckets, undirectedAdj, heightByKey, rowGap);
         if (candidateCost + 1 < bestCost) {
           bestCost = candidateCost;
           improved = true;
@@ -681,16 +681,16 @@ function orderClustersByConnectivity(clusters, allEdges) {
   return [...placed, ...isolated];
 }
 
-function packClusters2D(laidOutClusters) {
+function packClusters2D(laidOutClusters, clusterGap = CLUSTER_GAP) {
   if (laidOutClusters.length === 0) return { width: 0, height: 0, offsets: new Map() };
 
   const totalArea = laidOutClusters.reduce(
-    (sum, c) => sum + (c.width + CLUSTER_GAP) * (c.height + CLUSTER_GAP),
+    (sum, c) => sum + (c.width + clusterGap) * (c.height + clusterGap),
     0,
   );
   const maxClusterWidth = Math.max(...laidOutClusters.map((c) => c.width), 0);
   const targetWidth = Math.max(
-    maxClusterWidth + CLUSTER_GAP,
+    maxClusterWidth + clusterGap,
     Math.sqrt(totalArea * 1.65),
   );
 
@@ -717,7 +717,7 @@ function packClusters2D(laidOutClusters) {
         bestX = startX;
       }
     }
-    return { x: bestX, y: Number.isFinite(bestY) ? bestY : maxY + CLUSTER_GAP };
+    return { x: bestX, y: Number.isFinite(bestY) ? bestY : maxY + clusterGap };
   };
 
   const updateSkyline = (sx, cw, newBottom) => {
@@ -746,10 +746,10 @@ function packClusters2D(laidOutClusters) {
   };
 
   for (const cluster of laidOutClusters) {
-    const slotW = Math.ceil(cluster.width + CLUSTER_GAP);
+    const slotW = Math.ceil(cluster.width + clusterGap);
     const slot = findSlot(slotW);
     offsets.set(cluster.id, { x: Math.round(slot.x), y: Math.round(slot.y) });
-    updateSkyline(slot.x, slotW, slot.y + cluster.height + CLUSTER_GAP);
+    updateSkyline(slot.x, slotW, slot.y + cluster.height + clusterGap);
     maxX = Math.max(maxX, slot.x + cluster.width);
     maxY = Math.max(maxY, slot.y + cluster.height);
   }
@@ -761,7 +761,7 @@ function packClusters2D(laidOutClusters) {
   };
 }
 
-function resolveFixedOverlaps(movableKeys, fixedRects, heightByKey, tableWidth, positions) {
+function resolveFixedOverlaps(movableKeys, fixedRects, heightByKey, tableWidth, positions, minGap = 24) {
   if (fixedRects.length === 0) return;
   const placed = [...fixedRects];
   for (const k of movableKeys) {
@@ -771,9 +771,9 @@ function resolveFixedOverlaps(movableKeys, fixedRects, heightByKey, tableWidth, 
     const rect = { x: pos.x, y: pos.y, width: tableWidth, height: h };
     let guard = 0;
     while (guard < 100) {
-      const hit = placed.find((r) => rectsOverlap(rect, r, 24));
+      const hit = placed.find((r) => rectsOverlap(rect, r, minGap));
       if (!hit) break;
-      rect.y = Math.round(hit.y + hit.height + 40);
+      rect.y = Math.round(hit.y + hit.height + Math.max(24, minGap + 12));
       guard += 1;
     }
     positions.set(k, { x: rect.x, y: rect.y });
@@ -931,6 +931,7 @@ export async function computeLayoutCore({
   heightsById = null,
   tableWidth = DEFAULT_TABLE_WIDTH,
   mode = "SMART_2D",
+  spacingPercent = 100,
   respectLocked = true,
   avoidLabelCollisions = true,
   reorderFields = false,
@@ -1000,17 +1001,29 @@ export async function computeLayoutCore({
   const positions = new Map();
   let stats = { clusterCount: 1, hubCount: hubs.size, width: 0, height: 0 };
 
-  // Widen corridors dynamically when label-collision avoidance is enabled
-  let effectiveColGap = COL_GAP;
-  let effectiveRowGap = ROW_GAP;
+  const clampedSpacing = Number.isFinite(Number(spacingPercent))
+    ? Math.min(500, Math.max(5, Number(spacingPercent)))
+    : 100;
+  // Current baseline spacing corresponds to 60%; default 100% is ~1.67x more spacious
+  const spacingScale = clampedSpacing / 60;
+
+  // Widen corridors dynamically when label-collision avoidance is enabled, then scale by spacingPercent
+  let baseColGap = COL_GAP;
+  let baseRowGap = ROW_GAP;
   if (avoidLabelCollisions && relationships.length > 0) {
     const maxLen = Math.min(
       28,
       Math.max(14, ...relationships.map((r) => String(r.name || "").length)),
     );
-    effectiveColGap = Math.min(340, Math.max(248, Math.round(maxLen * 7.2 + 116)));
-    effectiveRowGap = 96;
+    baseColGap = Math.min(340, Math.max(248, Math.round(maxLen * 7.2 + 116)));
+    baseRowGap = 96;
   }
+  const effectiveColGap = Math.max(24, Math.round(baseColGap * spacingScale));
+  const effectiveRowGap = Math.max(16, Math.round(baseRowGap * spacingScale));
+  const effectiveClusterGap = Math.max(36, Math.round(CLUSTER_GAP * spacingScale));
+  const effectiveHubColGap = Math.max(24, Math.round(96 * spacingScale));
+  const effectiveIsoColGap = Math.max(20, Math.round(72 * spacingScale));
+  const effectiveGridRowGap = Math.max(16, Math.round(48 * spacingScale));
 
   if (mode === "RIGHT" || mode === "DOWN") {
     report(30, "Running hierarchical ELK layout...");
@@ -1021,6 +1034,17 @@ export async function computeLayoutCore({
     const isolatedNonHub = nonHubKeys.filter(
       (k) => !businessEdges.some((e) => e.child === k || e.parent === k),
     );
+
+    const hubGrid =
+      hubs.size > 0
+        ? packGrid([...hubs], heightByKey, tableWidth, {
+            colGap: effectiveHubColGap,
+            rowGap: effectiveGridRowGap,
+            minCols: Math.min(4, hubs.size),
+            maxCols: 5,
+          })
+        : null;
+    const hubOffset = hubGrid ? hubGrid.height + effectiveClusterGap : 0;
 
     let maxBottomY = PADDING;
     if (connectedNonHub.length > 0) {
@@ -1039,7 +1063,7 @@ export async function computeLayoutCore({
           "elk.layered.layering.strategy": "NETWORK_SIMPLEX",
           "elk.layered.cycleBreaking.strategy": "GREEDY",
           "elk.separateConnectedComponents": "true",
-          "elk.spacing.componentComponent": "110",
+          "elk.spacing.componentComponent": String(Math.max(40, Math.round(110 * spacingScale))),
           "elk.spacing.nodeNode": String(effectiveRowGap),
           "elk.layered.spacing.nodeNodeBetweenLayers": String(effectiveColGap),
           "elk.padding": `[top=${PADDING},left=${PADDING},bottom=${PADDING},right=${PADDING}]`,
@@ -1061,7 +1085,6 @@ export async function computeLayoutCore({
       }
       const ox = Number.isFinite(minX) ? PADDING - minX : 0;
       const oy = Number.isFinite(minY) ? PADDING - minY : 0;
-      const hubOffset = hubs.size > 0 ? 220 : 0;
       for (const c of res.children ?? []) {
         const x = Math.round((c.x ?? 0) + ox);
         const y = Math.round((c.y ?? 0) + oy + hubOffset);
@@ -1070,13 +1093,7 @@ export async function computeLayoutCore({
       }
     }
 
-    if (hubs.size > 0) {
-      const hubGrid = packGrid([...hubs], heightByKey, tableWidth, {
-        colGap: 90,
-        rowGap: 48,
-        minCols: Math.min(4, hubs.size),
-        maxCols: 5,
-      });
+    if (hubGrid) {
       for (const [k, pos] of hubGrid.positions.entries()) {
         positions.set(k, { x: PADDING + pos.x, y: PADDING + pos.y });
       }
@@ -1087,12 +1104,12 @@ export async function computeLayoutCore({
 
     if (isolatedNonHub.length > 0) {
       const isoGrid = packGrid(isolatedNonHub, heightByKey, tableWidth, {
-        colGap: 72,
-        rowGap: 48,
+        colGap: effectiveIsoColGap,
+        rowGap: effectiveGridRowGap,
         minCols: 3,
         maxCols: 6,
       });
-      const baseY = maxBottomY + 120;
+      const baseY = maxBottomY + Math.max(40, Math.round(120 * spacingScale));
       for (const [k, pos] of isoGrid.positions.entries()) {
         positions.set(k, { x: PADDING + pos.x, y: baseY + pos.y });
       }
@@ -1144,8 +1161,8 @@ export async function computeLayoutCore({
             id: cluster.id,
             layoutOptions: {
               "elk.algorithm": "stress",
-              "elk.stress.desiredEdgeLength": "320",
-              "elk.spacing.nodeNode": "80",
+              "elk.stress.desiredEdgeLength": String(Math.max(160, Math.round(320 * Math.min(2.5, spacingScale)))),
+              "elk.spacing.nodeNode": String(Math.max(32, Math.round(80 * Math.min(2.5, spacingScale)))),
             },
             children: cluster.keys.map((k) => ({
               id: k,
@@ -1174,8 +1191,8 @@ export async function computeLayoutCore({
         laidOutClusters.push({ ...cluster, ...refined });
       } else {
         const grid = packGrid(cluster.keys, heightByKey, tableWidth, {
-          colGap: cluster.kind === "hubs" ? 96 : 72,
-          rowGap: 48,
+          colGap: cluster.kind === "hubs" ? effectiveHubColGap : effectiveIsoColGap,
+          rowGap: effectiveGridRowGap,
           minCols: cluster.keys.length === 1 ? 1 : 2,
           maxCols: cluster.kind === "isolated" ? 4 : 3,
         });
@@ -1185,7 +1202,7 @@ export async function computeLayoutCore({
 
     report(88, "Packing 2D workspace map...");
     const orderedClusters = orderClustersByConnectivity(laidOutClusters, allEdges);
-    const packed = packClusters2D(orderedClusters);
+    const packed = packClusters2D(orderedClusters, effectiveClusterGap);
 
     for (const cluster of orderedClusters) {
       const offset = packed.offsets.get(cluster.id) ?? { x: PADDING, y: PADDING };
@@ -1212,7 +1229,14 @@ export async function computeLayoutCore({
     width: tableWidth,
     height: heightByKey.get(String(t.id)) ?? 160,
   }));
-  resolveFixedOverlaps(movableKeys, fixedRects, heightByKey, tableWidth, positions);
+  resolveFixedOverlaps(
+    movableKeys,
+    fixedRects,
+    heightByKey,
+    tableWidth,
+    positions,
+    Math.min(24, effectiveRowGap),
+  );
 
   let reorderedFieldsById = {};
   if (reorderFields) {

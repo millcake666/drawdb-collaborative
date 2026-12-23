@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { v4 as uuidv4 } from "uuid";
 import { Slot } from "../../context/ExtensionsContext";
 import { createPortal } from "react-dom";
@@ -96,6 +96,14 @@ import ConfigureCustomTypes from "./ConfigureCustomTypes";
 import { useDiagramList } from "./Modal/Open/hooks/useDiagramList";
 import { mergeDiagrams, sortDiagrams } from "./Modal/Open/diagram";
 
+const SPACING_PRESETS = [10, 25, 50, 75, 100, 125, 150, 200, 300];
+
+const clampSpacingPercent = (value, fallback = 100) => {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.round(Math.min(500, Math.max(5, n)));
+};
+
 export default function ControlPanel({
   title,
   setTitle,
@@ -152,6 +160,23 @@ export default function ControlPanel({
   const { t, i18n } = useTranslation();
   const { autoLayoutPrefs, updateAutoLayoutPrefs } = useAuth();
   const [layoutPopoverVisible, setLayoutPopoverVisible] = useState(false);
+  const [spacingDraft, setSpacingDraft] = useState(
+    autoLayoutPrefs.spacingPercent,
+  );
+  const layoutPopoverRef = useRef(null);
+
+  useEffect(() => {
+    setSpacingDraft(autoLayoutPrefs.spacingPercent);
+  }, [autoLayoutPrefs.spacingPercent]);
+
+  const commitSpacingDraft = (rawValue = spacingDraft) => {
+    const next = clampSpacingPercent(rawValue, autoLayoutPrefs.spacingPercent);
+    setSpacingDraft(next);
+    if (next !== autoLayoutPrefs.spacingPercent) {
+      updateAutoLayoutPrefs({ spacingPercent: next });
+    }
+    return next;
+  };
   const { version, gistId, setGistId } = useContext(IdContext);
   const isTemplate = useMatch("/editor/templates/:id");
   const navigate = useNavigateWithParams();
@@ -1925,9 +1950,13 @@ export default function ControlPanel({
               position="top"
               trigger="click"
               visible={layoutPopoverVisible}
-              onVisibleChange={setLayoutPopoverVisible}
+              onVisibleChange={(visible) => {
+                if (!visible) commitSpacingDraft(spacingDraft);
+                setLayoutPopoverVisible(visible);
+              }}
               content={
                 <div
+                  ref={layoutPopoverRef}
                   className="popover-theme w-[320px] p-4 space-y-3"
                   onClick={(e) => e.stopPropagation()}
                 >
@@ -1956,6 +1985,75 @@ export default function ControlPanel({
                         },
                       ]}
                     />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-xs text-zinc-500">
+                        Расстояние между таблицами
+                      </span>
+                      <span className="text-[11px] text-zinc-400">
+                        5% – 500%
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <InputNumber
+                        size="small"
+                        min={5}
+                        max={500}
+                        step={5}
+                        suffix="%"
+                        style={{ flex: 1 }}
+                        value={spacingDraft}
+                        onChange={(val) => setSpacingDraft(val)}
+                        onBlur={() => commitSpacingDraft(spacingDraft)}
+                        onEnterPress={(e) => {
+                          commitSpacingDraft(e.target?.value ?? spacingDraft);
+                          e.target?.blur?.();
+                        }}
+                      />
+                      <Dropdown
+                        trigger="click"
+                        position="bottomRight"
+                        getPopupContainer={() =>
+                          layoutPopoverRef.current || document.body
+                        }
+                        render={
+                          <Dropdown.Menu>
+                            {SPACING_PRESETS.map((pct) => (
+                              <Dropdown.Item
+                                key={pct}
+                                active={autoLayoutPrefs.spacingPercent === pct}
+                                onClick={() => {
+                                  setSpacingDraft(pct);
+                                  updateAutoLayoutPrefs({
+                                    spacingPercent: pct,
+                                  });
+                                }}
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  gap: "12px",
+                                }}
+                              >
+                                <span>{pct}%</span>
+                                {pct === 100 && (
+                                  <span className="text-[11px] text-zinc-400">
+                                    по умолчанию
+                                  </span>
+                                )}
+                              </Dropdown.Item>
+                            ))}
+                          </Dropdown.Menu>
+                        }
+                      >
+                        <Button
+                          size="small"
+                          type="tertiary"
+                          icon={<IconCaretdown size="small" />}
+                          aria-label="Выбрать расстояние в процентах"
+                        />
+                      </Dropdown>
+                    </div>
                   </div>
                   <Divider margin="6px" />
                   <Checkbox
@@ -2031,8 +2129,12 @@ export default function ControlPanel({
                         layout.readOnly || isAutoLayingOut || tables.length < 2
                       }
                       onClick={() => {
+                        const nextSpacing = commitSpacingDraft(spacingDraft);
                         setLayoutPopoverVisible(false);
-                        onAutoLayout?.(autoLayoutPrefs);
+                        onAutoLayout?.({
+                          ...autoLayoutPrefs,
+                          spacingPercent: nextSpacing,
+                        });
                       }}
                     >
                       Расставить
