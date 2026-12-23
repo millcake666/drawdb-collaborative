@@ -13,12 +13,24 @@ import {
 
 const labelFontSize = 16;
 
-function Relationship({ data, routed = null, showInlineLabel = true }) {
+function Relationship({
+  data,
+  routed = null,
+  showInlineLabel = true,
+  isDraggingThis = false,
+  onSegmentPointerDown,
+  onSegmentDoubleClick,
+  onSegmentContextMenu,
+  onWaypointPointerDown,
+  onWaypointDoubleClick,
+  onWaypointContextMenu,
+}) {
   const { settings } = useSettings();
   const { tables, relationships } = useDiagram();
   const { layout } = useLayout();
   const { selectedElement, setSelectedElement } = useSelect();
   const { t } = useTranslation();
+  const [hovered, setHovered] = useState(false);
 
   const pathValues = useMemo(() => {
     const startTable = tables.find((t) => t.id === data.startTableId);
@@ -182,6 +194,13 @@ function Relationship({ data, routed = null, showInlineLabel = true }) {
     }
   };
 
+  const isSelected =
+    selectedElement.element === ObjectType.RELATIONSHIP &&
+    selectedElement.id === data.id;
+  const showHandles =
+    useRouted && !layout.readOnly && (hovered || isSelected || isDraggingThis);
+  const isHighlighted = isSelected || isDraggingThis || hovered;
+
   const isSideSheetOpen =
     selectedElement.element === ObjectType.RELATIONSHIP &&
     selectedElement.id === data.id &&
@@ -190,24 +209,109 @@ function Relationship({ data, routed = null, showInlineLabel = true }) {
 
   if (!pathValues) return null;
 
+  const routedPoints = useRouted && Array.isArray(routed?.points) ? routed.points : null;
+
   return (
     <>
-      <g className="select-none group" onDoubleClick={edit}>
-        {/* invisible wider path for better hover ux */}
-        <path
-          d={pathD}
-          fill="none"
-          stroke="transparent"
-          strokeWidth={12}
-          cursor="pointer"
-        />
+      <g
+        className="select-none group"
+        onDoubleClick={useRouted ? undefined : edit}
+        onPointerEnter={() => setHovered(true)}
+        onPointerLeave={() => setHovered(false)}
+      >
+        {/* Invisible hit targets: per-segment for routed edges so each line can be dragged independently */}
+        {routedPoints && routedPoints.length >= 2 ? (
+          routedPoints.slice(0, -1).map((p1, i) => {
+            const p2 = routedPoints[i + 1];
+            const isHoriz = Math.abs(p1.y - p2.y) <= 1;
+            const isVert = Math.abs(p1.x - p2.x) <= 1;
+            const segCursor = layout.readOnly
+              ? "pointer"
+              : isHoriz
+                ? "ns-resize"
+                : isVert
+                  ? "ew-resize"
+                  : "move";
+            return (
+              <line
+                key={`seg_${i}`}
+                x1={p1.x}
+                y1={p1.y}
+                x2={p2.x}
+                y2={p2.y}
+                stroke="transparent"
+                strokeWidth={14}
+                strokeLinecap="round"
+                cursor={segCursor}
+                onPointerDown={(e) => onSegmentPointerDown?.(e, data, routed, i)}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  onSegmentDoubleClick?.(e, data, routed, i);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSegmentContextMenu?.(e, data, routed, i);
+                }}
+              />
+            );
+          })
+        ) : (
+          <path
+            d={pathD}
+            fill="none"
+            stroke="transparent"
+            strokeWidth={12}
+            cursor="pointer"
+          />
+        )}
         <path
           ref={pathRef}
           d={pathD}
           className="relationship-path"
           fill="none"
-          cursor="pointer"
+          pointerEvents="none"
+          style={
+            isHighlighted
+              ? { stroke: "#0284c7", strokeWidth: 2.2 }
+              : undefined
+          }
         />
+        {showHandles &&
+          routedPoints &&
+          routedPoints.length >= 3 &&
+          routedPoints.slice(1, -1).map((pt, wi) => (
+            <g
+              key={`wp_${wi}`}
+              onPointerDown={(e) => onWaypointPointerDown?.(e, data, routed, wi)}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                onWaypointDoubleClick?.(e, data, routed, wi);
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onWaypointContextMenu?.(e, data, routed, wi);
+              }}
+            >
+              <circle
+                cx={pt.x}
+                cy={pt.y}
+                r={11}
+                fill="transparent"
+                cursor="grab"
+              />
+              <circle
+                cx={pt.x}
+                cy={pt.y}
+                r={5.5}
+                fill={settings.mode === "dark" ? "#18181b" : "#ffffff"}
+                stroke="#0284c7"
+                strokeWidth={2}
+                pointerEvents="none"
+              />
+            </g>
+          ))}
         {showInlineLabel && settings.showRelationshipLabels && (
           <text
             x={labelX}
@@ -217,13 +321,14 @@ function Relationship({ data, routed = null, showInlineLabel = true }) {
             fontWeight={500}
             ref={labelRef}
             className="group-hover:fill-sky-600"
+            pointerEvents="none"
           >
             {data.name}
           </text>
         )}
         {(composite || useRouted || pathRef.current) &&
           settings.showCardinality && (
-          <>
+          <g pointerEvents="none">
             <CardinalityLabel
               x={cardinalityStartX}
               y={cardinalityStartY}
@@ -234,7 +339,7 @@ function Relationship({ data, routed = null, showInlineLabel = true }) {
               y={cardinalityEndY}
               text={cardinalityEnd}
             />
-          </>
+          </g>
         )}
       </g>
       {isSideSheetOpen && (

@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Slot } from "../../context/ExtensionsContext";
 import {
   Action,
@@ -6,6 +7,7 @@ import {
   Constraint,
   darkBgTheme,
   ObjectType,
+  Tab,
   gridSize,
   gridCircleRadius,
   minAreaSize,
@@ -37,18 +39,161 @@ import { getRectFromEndpoints, isInsideRect } from "../../utils/rect";
 import { routeRelationships } from "../../utils/routeRelationships";
 import { nanoid } from "nanoid";
 
+function materializeWaypoints(rel, routed) {
+  if (Array.isArray(rel?.waypoints) && rel.waypoints.length > 0) {
+    return rel.waypoints.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
+  }
+  const pts = routed?.points;
+  if (Array.isArray(pts) && pts.length >= 3) {
+    return pts.slice(1, -1).map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }));
+  }
+  return [];
+}
+
+function projectPointOntoSegment(px, py, a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) {
+    return { x: Math.round(a.x), y: Math.round(a.y) };
+  }
+  const t = Math.max(0.05, Math.min(0.95, ((px - a.x) * dx + (py - a.y) * dy) / lenSq));
+  return {
+    x: Math.round(a.x + dx * t),
+    y: Math.round(a.y + dy * t),
+  };
+}
+
+function pruneDuplicateWaypoints(waypoints) {
+  const out = [];
+  for (const p of waypoints || []) {
+    const pt = { x: Math.round(p.x), y: Math.round(p.y) };
+    const last = out[out.length - 1];
+    if (last && Math.hypot(last.x - pt.x, last.y - pt.y) < 1) continue;
+    out.push(pt);
+  }
+  return out;
+}
+
+function buildSegmentDragPlan(rel, routed, segmentIndex, diagramPos) {
+  const pts = routed?.points || [];
+  const N = pts.length;
+  if (N < 2 || segmentIndex < 0 || segmentIndex >= N - 1) return null;
+
+  const a = pts[segmentIndex];
+  const b = pts[segmentIndex + 1];
+  const isHoriz = Math.abs(a.y - b.y) <= 1;
+  const isVert = Math.abs(a.x - b.x) <= 1;
+  const startWaypoints = materializeWaypoints(rel, routed);
+
+  // Interior segment between two existing waypoints
+  if (segmentIndex >= 1 && segmentIndex <= N - 3) {
+    return {
+      dragBaseWaypoints: startWaypoints,
+      idxA: segmentIndex - 1,
+      idxB: segmentIndex,
+      axis: isHoriz ? "y" : isVert ? "x" : "both",
+    };
+  }
+
+  // Direct 2-point line (no waypoints yet)
+  if (N === 2) {
+    if (isHoriz) {
+      const dir = b.x >= a.x ? 1 : -1;
+      const stub = Math.min(28, Math.max(12, Math.abs(b.x - a.x) * 0.2));
+      const sx = Math.round(a.x + dir * stub);
+      const ex = Math.round(b.x - dir * stub);
+      return {
+        dragBaseWaypoints: [
+          { x: sx, y: Math.round(a.y) },
+          { x: sx, y: Math.round(a.y) },
+          { x: ex, y: Math.round(b.y) },
+          { x: ex, y: Math.round(b.y) },
+        ],
+        idxA: 1,
+        idxB: 2,
+        axis: "y",
+      };
+    }
+    const mid = projectPointOntoSegment(diagramPos.x, diagramPos.y, a, b);
+    return {
+      dragBaseWaypoints: [mid],
+      idxA: 0,
+      idxB: 0,
+      axis: "both",
+    };
+  }
+
+  // First segment attached to start table
+  if (segmentIndex === 0) {
+    if (isHoriz) {
+      const dir = b.x >= a.x ? 1 : -1;
+      const stubX = Math.round(
+        a.x + dir * Math.min(24, Math.max(12, Math.abs(b.x - a.x) * 0.35)),
+      );
+      return {
+        dragBaseWaypoints: [
+          { x: stubX, y: Math.round(a.y) },
+          { x: stubX, y: Math.round(a.y) },
+          ...startWaypoints,
+        ],
+        idxA: 1,
+        idxB: 2,
+        axis: "y",
+      };
+    }
+    return {
+      dragBaseWaypoints: startWaypoints,
+      idxA: 0,
+      idxB: 0,
+      axis: isVert ? "x" : "both",
+    };
+  }
+
+  // Last segment attached to end table
+  if (isHoriz) {
+    const dir = a.x >= b.x ? 1 : -1;
+    const stubX = Math.round(
+      b.x + dir * Math.min(24, Math.max(12, Math.abs(a.x - b.x) * 0.35)),
+    );
+    return {
+      dragBaseWaypoints: [
+        ...startWaypoints,
+        { x: stubX, y: Math.round(b.y) },
+        { x: stubX, y: Math.round(b.y) },
+      ],
+      idxA: startWaypoints.length - 1,
+      idxB: startWaypoints.length,
+      axis: "y",
+    };
+  }
+  return {
+    dragBaseWaypoints: startWaypoints,
+    idxA: startWaypoints.length - 1,
+    idxB: startWaypoints.length - 1,
+    axis: isVert ? "x" : "both",
+  };
+}
+
 const DiagramScene = memo(function DiagramScene({
   areas,
   relationships,
   tables,
   notes,
   routedRelationships,
+  draggingRelId,
   setAreaResize,
   setAreaInitDimensions,
   setHoveredTable,
   handleGripField,
   setLinkingLine,
   onElementPointerDown,
+  onSegmentPointerDown,
+  onSegmentDoubleClick,
+  onSegmentContextMenu,
+  onWaypointPointerDown,
+  onWaypointDoubleClick,
+  onWaypointContextMenu,
 }) {
   return (
     <>
@@ -67,6 +212,13 @@ const DiagramScene = memo(function DiagramScene({
           data={e}
           routed={routedRelationships.get(e.id)}
           showInlineLabel={!routedRelationships.get(e.id)}
+          isDraggingThis={draggingRelId === e.id}
+          onSegmentPointerDown={onSegmentPointerDown}
+          onSegmentDoubleClick={onSegmentDoubleClick}
+          onSegmentContextMenu={onSegmentContextMenu}
+          onWaypointPointerDown={onWaypointPointerDown}
+          onWaypointDoubleClick={onWaypointDoubleClick}
+          onWaypointContextMenu={onWaypointContextMenu}
         />
       ))}
       {tables.map((table) => (
@@ -105,8 +257,15 @@ export default function Canvas() {
     pointer,
   } = useCanvas();
 
-  const { tables, updateTable, relationships, addRelationship, database } =
-    useDiagram();
+  const {
+    tables,
+    updateTable,
+    relationships,
+    addRelationship,
+    updateRelationship,
+    deleteRelationship,
+    database,
+  } = useDiagram();
   const { setSaveState } = useSaveState();
   const { areas, updateArea } = useAreas();
   const { notes, updateNote } = useNotes();
@@ -128,15 +287,28 @@ export default function Canvas() {
     tableLocks,
   } = useCollab();
 
+  const [relDragPreview, setRelDragPreview] = useState(null);
+  const [relContextMenu, setRelContextMenu] = useState(null);
+  const relDragRef = useRef(null);
+
+  const effectiveRelationships = useMemo(() => {
+    if (!relDragPreview) return relationships;
+    return relationships.map((r) =>
+      r.id === relDragPreview.relId
+        ? { ...r, waypoints: relDragPreview.waypoints }
+        : r,
+    );
+  }, [relationships, relDragPreview]);
+
   const routedRelationships = useMemo(
     () =>
       routeRelationships({
         tables,
-        relationships,
+        relationships: effectiveRelationships,
         tableWidth: settings.tableWidth,
         showComments: settings.showComments,
       }),
-    [tables, relationships, settings.tableWidth, settings.showComments],
+    [tables, effectiveRelationships, settings.tableWidth, settings.showComments],
   );
 
   const notDragging = {
@@ -231,6 +403,22 @@ export default function Canvas() {
         spacePressedRef.current = true;
         if (!panRef.current.active) pointer.setStyle("grab");
       }
+      if (e.key === "Escape") {
+        setRelContextMenu(null);
+        if (relDragRef.current) {
+          const { pointerId } = relDragRef.current;
+          relDragRef.current = null;
+          setRelDragPreview(null);
+          try {
+            if (pointerId !== null) {
+              canvasRef.current?.releasePointerCapture?.(pointerId);
+            }
+          } catch {
+            // Ignore
+          }
+          pointer.setStyle(spacePressedRef.current ? "grab" : "default");
+        }
+      }
     };
     const onKeyUp = (e) => {
       if (e.code === "Space") {
@@ -240,6 +428,7 @@ export default function Canvas() {
     };
     const onBlur = () => {
       spacePressedRef.current = false;
+      setRelContextMenu(null);
     };
 
     window.addEventListener("keydown", onKeyDown);
@@ -251,6 +440,262 @@ export default function Canvas() {
       window.removeEventListener("blur", onBlur);
     };
   }, [pointer]);
+
+  useEffect(() => {
+    if (!relContextMenu) return;
+    const dismiss = (e) => {
+      if (e?.target?.closest?.("[data-rel-ctx-menu]")) return;
+      setRelContextMenu(null);
+    };
+    window.addEventListener("pointerdown", dismiss, { capture: true });
+    window.addEventListener("wheel", dismiss, { capture: true, passive: true });
+    window.addEventListener("blur", dismiss);
+    return () => {
+      window.removeEventListener("pointerdown", dismiss, { capture: true });
+      window.removeEventListener("wheel", dismiss, { capture: true });
+      window.removeEventListener("blur", dismiss);
+    };
+  }, [relContextMenu]);
+
+  const commitRelationshipWaypoints = useCallback(
+    (rel, nextWaypoints, label, overrideOrigWaypoints = undefined) => {
+      const prevRaw =
+        overrideOrigWaypoints !== undefined
+          ? overrideOrigWaypoints
+          : rel?.waypoints;
+      const prevNormalized =
+        Array.isArray(prevRaw) && prevRaw.length > 0
+          ? prevRaw.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }))
+          : undefined;
+      const cleaned = Array.isArray(nextWaypoints)
+        ? pruneDuplicateWaypoints(nextWaypoints)
+        : [];
+      const normalized = cleaned.length > 0 ? cleaned : undefined;
+
+      updateRelationship(rel.id, { waypoints: normalized });
+      setUndoStack((prev) => [
+        ...prev,
+        {
+          action: Action.EDIT,
+          element: ObjectType.RELATIONSHIP,
+          rid: rel.id,
+          undo: { waypoints: prevNormalized },
+          redo: { waypoints: normalized },
+          message: label,
+        },
+      ]);
+      setRedoStack([]);
+      setSelectedElement((prev) => ({
+        ...prev,
+        element: ObjectType.RELATIONSHIP,
+        id: rel.id,
+        open: false,
+      }));
+    },
+    [updateRelationship, setUndoStack, setRedoStack, setSelectedElement],
+  );
+
+  const handleAddWaypoint = useCallback(
+    (rel, routed, segmentIndex, diagramPos) => {
+      const pts = routed?.points;
+      if (!Array.isArray(pts) || segmentIndex < 0 || segmentIndex >= pts.length - 1) {
+        return;
+      }
+      const inserted = projectPointOntoSegment(
+        diagramPos.x,
+        diagramPos.y,
+        pts[segmentIndex],
+        pts[segmentIndex + 1],
+      );
+      const next = materializeWaypoints(rel, routed);
+      next.splice(segmentIndex, 0, inserted);
+      commitRelationshipWaypoints(rel, next, "Add relationship node");
+    },
+    [commitRelationshipWaypoints],
+  );
+
+  const handleDeleteWaypoint = useCallback(
+    (rel, routed, waypointIndex) => {
+      const next = materializeWaypoints(rel, routed).filter(
+        (_, i) => i !== waypointIndex,
+      );
+      commitRelationshipWaypoints(rel, next, "Delete relationship node");
+    },
+    [commitRelationshipWaypoints],
+  );
+
+  const handleResetWaypoints = useCallback(
+    (rel) => {
+      commitRelationshipWaypoints(rel, undefined, "Reset relationship route");
+    },
+    [commitRelationshipWaypoints],
+  );
+
+  const handleEditRelationship = useCallback(
+    (rel) => {
+      if (!layout.sidebar) {
+        setSelectedElement((prev) => ({
+          ...prev,
+          element: ObjectType.RELATIONSHIP,
+          id: rel.id,
+          open: true,
+        }));
+      } else {
+        setSelectedElement((prev) => ({
+          ...prev,
+          currentTab: Tab.RELATIONSHIPS,
+          element: ObjectType.RELATIONSHIP,
+          id: rel.id,
+          open: true,
+        }));
+        if (selectedElement.currentTab !== Tab.RELATIONSHIPS) return;
+        document
+          .getElementById(`scroll_ref_${rel.id}`)
+          ?.scrollIntoView({ behavior: "smooth" });
+      }
+    },
+    [layout.sidebar, selectedElement.currentTab, setSelectedElement],
+  );
+
+  const handleSegmentPointerDown = useCallback(
+    (e, rel, routed, segmentIndex) => {
+      if (e.button !== 0 || layout.readOnly) return;
+      e.stopPropagation();
+      setRelContextMenu(null);
+      setSelectedElement((prev) => ({
+        ...prev,
+        element: ObjectType.RELATIONSHIP,
+        id: rel.id,
+        open: false,
+      }));
+      const diagramPos = coords.getPointerFromEvent(e).diagram;
+      const plan = buildSegmentDragPlan(rel, routed, segmentIndex, diagramPos);
+      if (!plan) return;
+      const origWaypoints =
+        Array.isArray(rel.waypoints) && rel.waypoints.length > 0
+          ? rel.waypoints.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }))
+          : undefined;
+
+      canvasRef.current?.setPointerCapture?.(e.pointerId);
+      relDragRef.current = {
+        kind: "segment",
+        rel,
+        relId: rel.id,
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startDiagramX: diagramPos.x,
+        startDiagramY: diagramPos.y,
+        origWaypoints,
+        dragBaseWaypoints: plan.dragBaseWaypoints,
+        idxA: plan.idxA,
+        idxB: plan.idxB,
+        axis: plan.axis,
+        moved: false,
+        latestWaypoints: null,
+      };
+    },
+    [layout.readOnly, coords, setSelectedElement],
+  );
+
+  const handleSegmentDoubleClick = useCallback(
+    (e, rel, routed, segmentIndex) => {
+      if (layout.readOnly) return;
+      const diagramPos = coords.getPointerFromEvent(e).diagram;
+      handleAddWaypoint(rel, routed, segmentIndex, diagramPos);
+    },
+    [layout.readOnly, coords, handleAddWaypoint],
+  );
+
+  const handleSegmentContextMenu = useCallback(
+    (e, rel, routed, segmentIndex) => {
+      const diagramPos = coords.getPointerFromEvent(e).diagram;
+      setSelectedElement((prev) => ({
+        ...prev,
+        element: ObjectType.RELATIONSHIP,
+        id: rel.id,
+        open: false,
+      }));
+      setRelContextMenu({
+        kind: "segment",
+        x: Math.min(e.clientX, window.innerWidth - 230),
+        y: Math.min(e.clientY, window.innerHeight - 190),
+        rel,
+        routed,
+        segmentIndex,
+        diagramPos,
+      });
+    },
+    [coords, setSelectedElement],
+  );
+
+  const handleWaypointPointerDown = useCallback(
+    (e, rel, routed, waypointIndex) => {
+      if (e.button !== 0 || layout.readOnly) return;
+      e.stopPropagation();
+      setRelContextMenu(null);
+      setSelectedElement((prev) => ({
+        ...prev,
+        element: ObjectType.RELATIONSHIP,
+        id: rel.id,
+        open: false,
+      }));
+      const startWaypoints = materializeWaypoints(rel, routed);
+      if (waypointIndex < 0 || waypointIndex >= startWaypoints.length) return;
+      const origWaypoints =
+        Array.isArray(rel.waypoints) && rel.waypoints.length > 0
+          ? rel.waypoints.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }))
+          : undefined;
+      const diagramPos = coords.getPointerFromEvent(e).diagram;
+
+      canvasRef.current?.setPointerCapture?.(e.pointerId);
+      relDragRef.current = {
+        kind: "waypoint",
+        rel,
+        relId: rel.id,
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startDiagramX: diagramPos.x,
+        startDiagramY: diagramPos.y,
+        origWaypoints,
+        startWaypoints,
+        fullPoints: routed.points,
+        waypointIndex,
+        moved: false,
+        latestWaypoints: null,
+      };
+    },
+    [layout.readOnly, coords, setSelectedElement],
+  );
+
+  const handleWaypointDoubleClick = useCallback(
+    (e, rel, routed, waypointIndex) => {
+      if (layout.readOnly) return;
+      handleDeleteWaypoint(rel, routed, waypointIndex);
+    },
+    [layout.readOnly, handleDeleteWaypoint],
+  );
+
+  const handleWaypointContextMenu = useCallback(
+    (e, rel, routed, waypointIndex) => {
+      setSelectedElement((prev) => ({
+        ...prev,
+        element: ObjectType.RELATIONSHIP,
+        id: rel.id,
+        open: false,
+      }));
+      setRelContextMenu({
+        kind: "waypoint",
+        x: Math.min(e.clientX, window.innerWidth - 230),
+        y: Math.min(e.clientY, window.innerHeight - 160),
+        rel,
+        routed,
+        waypointIndex,
+      });
+    },
+    [setSelectedElement],
+  );
 
   useEffect(() => {
     if (linking) {
@@ -473,6 +918,67 @@ export default function Canvas() {
       return;
     }
 
+    // 2. Relationship segment / waypoint drag
+    if (relDragRef.current) {
+      const d = relDragRef.current;
+      if (!d.moved) {
+        if (
+          Math.hypot(e.clientX - d.startClientX, e.clientY - d.startClientY) <= 3
+        ) {
+          return;
+        }
+        d.moved = true;
+      }
+      const diagramPos = coords.getPointerFromEvent(e).diagram;
+      if (d.kind === "waypoint") {
+        let nx = diagramPos.x;
+        let ny = diagramPos.y;
+        if (settings.snapToGrid) {
+          nx = Math.round(nx / gridSize) * gridSize;
+          ny = Math.round(ny / gridSize) * gridSize;
+        } else {
+          // Soft orthogonal snap (6px) to neighboring polyline points
+          const prevPt = d.fullPoints?.[d.waypointIndex];
+          const nextPt = d.fullPoints?.[d.waypointIndex + 2];
+          if (prevPt && Math.abs(nx - prevPt.x) < 6) nx = prevPt.x;
+          else if (nextPt && Math.abs(nx - nextPt.x) < 6) nx = nextPt.x;
+          if (prevPt && Math.abs(ny - prevPt.y) < 6) ny = prevPt.y;
+          else if (nextPt && Math.abs(ny - nextPt.y) < 6) ny = nextPt.y;
+          nx = Math.round(nx);
+          ny = Math.round(ny);
+        }
+        const nextWaypoints = d.startWaypoints.map((p, i) =>
+          i === d.waypointIndex ? { x: nx, y: ny } : p,
+        );
+        d.latestWaypoints = nextWaypoints;
+        setRelDragPreview({ relId: d.relId, waypoints: nextWaypoints });
+      } else {
+        const dx = diagramPos.x - d.startDiagramX;
+        const dy = diagramPos.y - d.startDiagramY;
+        const base = d.dragBaseWaypoints;
+        const nextWaypoints = base.map((p, i) => {
+          if (i !== d.idxA && i !== d.idxB) return p;
+          let nx = d.axis === "x" || d.axis === "both" ? p.x + dx : p.x;
+          let ny = d.axis === "y" || d.axis === "both" ? p.y + dy : p.y;
+          if (settings.snapToGrid) {
+            if (d.axis === "x" || d.axis === "both") {
+              nx = Math.round(nx / gridSize) * gridSize;
+            }
+            if (d.axis === "y" || d.axis === "both") {
+              ny = Math.round(ny / gridSize) * gridSize;
+            }
+          } else {
+            nx = Math.round(nx);
+            ny = Math.round(ny);
+          }
+          return { x: nx, y: ny };
+        });
+        d.latestWaypoints = nextWaypoints;
+        setRelDragPreview({ relId: d.relId, waypoints: nextWaypoints });
+      }
+      return;
+    }
+
     if (selectedElement.open && !layout.sidebar) return;
     if (layout.readOnly) return;
 
@@ -587,15 +1093,12 @@ export default function Canvas() {
 
     const isMouseLeftButton = e.button === 0;
     const isMouseMiddleButton = e.button === 1;
-    const isMouseRightButton = e.button === 2;
 
-    // Right-click drag (ПКМ), Middle-click drag (СКМ), or Space + Left-click drag ALWAYS pans — even over tables
-    if (
-      isMouseMiddleButton ||
-      isMouseRightButton ||
-      (isMouseLeftButton && spacePressedRef.current)
-    ) {
+    // Middle-click drag or Space + Left-click drag ALWAYS pans — even over tables.
+    // Right-click is reserved for context menus.
+    if (isMouseMiddleButton || (isMouseLeftButton && spacePressedRef.current)) {
       e.preventDefault();
+      setRelContextMenu(null);
       elementPointerDownRef.current = null;
       canvasRef.current?.setPointerCapture?.(e.pointerId);
       panRef.current = {
@@ -624,10 +1127,35 @@ export default function Canvas() {
 
     if (!isMouseLeftButton) return;
 
+    setRelContextMenu(null);
     pointerDownActiveRef.current = true;
     const diagramPos = coords.getPointerFromEvent(e).diagram;
     const pointerDownElement = elementPointerDownRef.current;
     elementPointerDownRef.current = null;
+
+    // Empty-canvas Left-click drag pans the view (Shift/Ctrl/Cmd + LMB drag does marquee selection)
+    if (
+      pointerDownElement === null &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey
+    ) {
+      canvasRef.current?.setPointerCapture?.(e.pointerId);
+      panRef.current = {
+        active: true,
+        button: 0,
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        panStartX: transformRef.current.pan.x,
+        panStartY: transformRef.current.pan.y,
+        latestX: transformRef.current.pan.x,
+        latestY: transformRef.current.pan.y,
+        moved: false,
+      };
+      pointer.setStyle("grabbing");
+      return;
+    }
 
     setBulkSelectRect({
       x1: diagramPos.x,
@@ -691,12 +1219,37 @@ export default function Canvas() {
     if (!e.isPrimary) return;
     pointerDownActiveRef.current = false;
 
+    if (relDragRef.current) {
+      const d = relDragRef.current;
+      relDragRef.current = null;
+      setRelDragPreview(null);
+      try {
+        if (d.pointerId !== null) {
+          canvasRef.current?.releasePointerCapture?.(d.pointerId);
+        }
+      } catch {
+        // Ignore if capture was already released
+      }
+      if (d.moved && d.latestWaypoints) {
+        commitRelationshipWaypoints(
+          d.rel,
+          d.latestWaypoints,
+          d.kind === "waypoint"
+            ? "Move relationship node"
+            : "Move relationship segment",
+          d.origWaypoints,
+        );
+      }
+      pointer.setStyle(spacePressedRef.current ? "grab" : "default");
+      return;
+    }
+
     if (panRef.current.active) {
       if (panRafRef.current !== null) {
         window.cancelAnimationFrame(panRafRef.current);
         panRafRef.current = null;
       }
-      const { moved, latestX, latestY, pointerId } = panRef.current;
+      const { moved, button, latestX, latestY, pointerId } = panRef.current;
       panRef.current.active = false;
       panRef.current.pointerId = null;
       try {
@@ -712,6 +1265,15 @@ export default function Canvas() {
           pan: { x: latestX, y: latestY },
         }));
         setSaveState(State.SAVING);
+      } else if (button === 0) {
+        setSelectedElement((prev) => ({
+          ...prev,
+          element: ObjectType.NONE,
+          id: -1,
+          open: false,
+        }));
+        setBulkSelectedElements([]);
+        setRelContextMenu(null);
       }
       pointer.setStyle(spacePressedRef.current ? "grab" : "default");
       return;
@@ -1009,16 +1571,23 @@ export default function Canvas() {
           )}
           <DiagramScene
             areas={areas}
-            relationships={relationships}
+            relationships={effectiveRelationships}
             tables={tables}
             notes={notes}
             routedRelationships={routedRelationships}
+            draggingRelId={relDragPreview?.relId ?? null}
             setAreaResize={setAreaResize}
             setAreaInitDimensions={setAreaInitDimensions}
             setHoveredTable={setHoveredTable}
             handleGripField={handleGripField}
             setLinkingLine={setLinkingLine}
             onElementPointerDown={onElementPointerDown}
+            onSegmentPointerDown={handleSegmentPointerDown}
+            onSegmentDoubleClick={handleSegmentDoubleClick}
+            onSegmentContextMenu={handleSegmentContextMenu}
+            onWaypointPointerDown={handleWaypointPointerDown}
+            onWaypointDoubleClick={handleWaypointDoubleClick}
+            onWaypointContextMenu={handleWaypointContextMenu}
           />
           {linking && (
             <path
@@ -1039,6 +1608,91 @@ export default function Canvas() {
           )}
         </svg>
       </div>
+      {relContextMenu &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            data-rel-ctx-menu="true"
+            className="popover-theme rounded-lg shadow-xl border border-zinc-200 dark:border-zinc-700 py-1.5 min-w-[210px] text-sm select-none"
+            style={{
+              position: "fixed",
+              top: relContextMenu.y,
+              left: relContextMenu.x,
+              zIndex: 10000,
+            }}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {relContextMenu.kind === "segment" && !layout.readOnly && (
+              <button
+                type="button"
+                className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-700/70 transition-colors"
+                onClick={() => {
+                  handleAddWaypoint(
+                    relContextMenu.rel,
+                    relContextMenu.routed,
+                    relContextMenu.segmentIndex,
+                    relContextMenu.diagramPos,
+                  );
+                  setRelContextMenu(null);
+                }}
+              >
+                Добавить узел здесь
+              </button>
+            )}
+            {relContextMenu.kind === "waypoint" && !layout.readOnly && (
+              <button
+                type="button"
+                className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-700/70 transition-colors"
+                onClick={() => {
+                  handleDeleteWaypoint(
+                    relContextMenu.rel,
+                    relContextMenu.routed,
+                    relContextMenu.waypointIndex,
+                  );
+                  setRelContextMenu(null);
+                }}
+              >
+                Удалить узел
+              </button>
+            )}
+            {relContextMenu.routed?.isCustom && !layout.readOnly && (
+              <button
+                type="button"
+                className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-700/70 transition-colors"
+                onClick={() => {
+                  handleResetWaypoints(relContextMenu.rel);
+                  setRelContextMenu(null);
+                }}
+              >
+                Сбросить маршрут (авто)
+              </button>
+            )}
+            <div className="my-1 border-t border-zinc-200 dark:border-zinc-700" />
+            <button
+              type="button"
+              className="w-full text-left px-3 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-700/70 transition-colors"
+              onClick={() => {
+                handleEditRelationship(relContextMenu.rel);
+                setRelContextMenu(null);
+              }}
+            >
+              Редактировать связь
+            </button>
+            {relContextMenu.kind === "segment" && !layout.readOnly && (
+              <button
+                type="button"
+                className="w-full text-left px-3 py-1.5 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+                onClick={() => {
+                  deleteRelationship(relContextMenu.rel.id);
+                  setRelContextMenu(null);
+                }}
+              >
+                Удалить связь
+              </button>
+            )}
+          </div>,
+          document.body,
+        )}
       {settings.showDebugCoordinates && debugPointer && (
         <div className="fixed flex flex-col flex-wrap gap-6 bg-[rgba(var(--semi-grey-1),var(--tw-bg-opacity))]/40 border border-color bottom-4 right-4 p-4 rounded-xl backdrop-blur-xs pointer-events-none select-none">
           <table className="table-auto grow">

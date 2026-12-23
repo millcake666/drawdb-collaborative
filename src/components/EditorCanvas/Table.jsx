@@ -1,4 +1,5 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Action,
   Tab,
@@ -50,6 +51,36 @@ import {
   getRelationshipFields,
 } from "../../utils/utils";
 
+let lastCanvasMotionAt = 0;
+let motionListenersAttached = false;
+function ensureMotionListeners() {
+  if (motionListenersAttached || typeof window === "undefined") return;
+  motionListenersAttached = true;
+  const markMotion = () => {
+    lastCanvasMotionAt = performance.now();
+  };
+  window.addEventListener("wheel", markMotion, { capture: true, passive: true });
+  window.addEventListener("pointerdown", markMotion, {
+    capture: true,
+    passive: true,
+  });
+}
+
+function computeTooltipPos(rect) {
+  const estWidth = 280;
+  const estHeight = 160;
+  const margin = 12;
+  let left = rect.right + 10;
+  if (left + estWidth > window.innerWidth - margin) {
+    left = Math.max(margin, rect.left - estWidth - 10);
+  }
+  const top = Math.max(
+    margin,
+    Math.min(window.innerHeight - estHeight - margin, rect.top - 4),
+  );
+  return { top, left };
+}
+
 function Table({
   tableData,
   onPointerDown,
@@ -58,24 +89,61 @@ function Table({
   setLinkingLine,
 }) {
   const [hoveredField, setHoveredField] = useState(null);
+  const [tooltipPos, setTooltipPos] = useState(null);
+  const hoveredRowElRef = useRef(null);
   const { layout } = useLayout();
 
-  // Never let a field popover get trapped open during trackpad swipe, pan, or blur
+  useEffect(() => {
+    ensureMotionListeners();
+  }, []);
+
+  const clearHover = useCallback(() => {
+    setHoveredField(null);
+    setTooltipPos(null);
+    hoveredRowElRef.current = null;
+    setHoveredTable({ tableId: null, fieldId: null });
+  }, [setHoveredTable]);
+
+  // Deterministically dismiss hover tooltip whenever pointer leaves row bounds, canvas moves, or Escape/blur fires
   useEffect(() => {
     if (hoveredField === null) return;
-    const clearHover = () => {
-      setHoveredField(null);
-      setHoveredTable({ tableId: null, fieldId: null });
+    const onPointerMove = (e) => {
+      const el = hoveredRowElRef.current;
+      if (!el || !el.isConnected || e.buttons !== 0) {
+        clearHover();
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      if (
+        e.clientX < rect.left - 2 ||
+        e.clientX > rect.right + 2 ||
+        e.clientY < rect.top - 2 ||
+        e.clientY > rect.bottom + 2
+      ) {
+        clearHover();
+      }
     };
-    window.addEventListener("wheel", clearHover, { capture: true, passive: true });
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") clearHover();
+    };
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("wheel", clearHover, {
+      capture: true,
+      passive: true,
+    });
     window.addEventListener("pointerdown", clearHover, { capture: true });
     window.addEventListener("blur", clearHover);
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("mouseleave", clearHover);
     return () => {
+      window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("wheel", clearHover, { capture: true });
       window.removeEventListener("pointerdown", clearHover, { capture: true });
       window.removeEventListener("blur", clearHover);
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mouseleave", clearHover);
     };
-  }, [hoveredField, setHoveredTable]);
+  }, [hoveredField, clearHover]);
   const {
     database,
     tables,
@@ -308,10 +376,7 @@ function Table({
           lockedByParticipant ? "cursor-not-allowed" : "cursor-move"
         }`}
         onPointerDown={() => onPointerDown?.(tableData)}
-        onPointerLeave={() => {
-          setHoveredField(null);
-          setHoveredTable({ tableId: null, fieldId: null });
-        }}
+        onPointerLeave={clearHover}
       >
         <div
           onDoubleClick={openEditor}
@@ -460,98 +525,99 @@ function Table({
             )}
           </div>
 
-          {visibleFieldEntries.map(({ field: e }, i) => {
-            if (!settings.showFieldSummary || hoveredField !== i) {
-              return <div key={e.id ?? i}>{field(e, i)}</div>;
-            }
+          {visibleFieldEntries.map(({ field: e }, i) => (
+            <div key={e.id ?? i}>{field(e, i)}</div>
+          ))}
+        </div>
+      </foreignObject>
+      {settings.showFieldSummary &&
+        hoveredField !== null &&
+        visibleFieldEntries[hoveredField] &&
+        tooltipPos &&
+        typeof document !== "undefined" &&
+        createPortal(
+          (() => {
+            const e = visibleFieldEntries[hoveredField].field;
             const resolved = resolveType(database, e.type);
             const reference = getFieldReference(e);
             return (
-              <Popover
-                key={e.id ?? i}
-                trigger="custom"
-                visible={true}
-                content={
-                  <div className="popover-theme">
-                    <div
-                      className="flex justify-between items-center pb-2"
-                      style={{ direction: "ltr" }}
-                    >
-                      <p className="me-4 font-bold">{e.name}</p>
-                      <p
-                        className={
-                          "ms-4 font-mono " +
-                          (resolved.isCustom ? "" : resolved.color)
-                        }
-                        style={
-                          resolved.isCustom ? { color: resolved.color } : {}
-                        }
-                      >
-                        {e.type +
-                          ((resolved.isSized || resolved.hasPrecision) &&
-                          e.size &&
-                          e.size !== ""
-                            ? "(" + e.size + ")"
-                            : "")}
-                      </p>
-                    </div>
-                    <hr />
-                    {e.primary && (
-                      <Tag color="blue" className="me-2 my-2">
-                        {t("primary_key")}
-                      </Tag>
-                    )}
-                    {e.unique && (
-                      <Tag color="amber" className="me-2 my-2">
-                        {t("unique")}
-                      </Tag>
-                    )}
-                    {e.notNull && (
-                      <Tag color="purple" className="me-2 my-2">
-                        {t("not_null")}
-                      </Tag>
-                    )}
-                    {e.increment && (
-                      <Tag color="green" className="me-2 my-2">
-                        {t("autoincrement")}
-                      </Tag>
-                    )}
-                    {reference && (
-                      <Tag color="light-blue" className="me-2 my-2">
-                        {t("foreign_key")}
-                      </Tag>
-                    )}
-                    {reference && (
-                      <p>
-                        <strong>{t("references")}: </strong>
-                        {reference.tableName}({reference.fieldName})
-                      </p>
-                    )}
-                    <p>
-                      <strong>{t("default_value")}: </strong>
-                      {e.default === "" ? t("not_set") : e.default}
-                    </p>
-                    <p className="max-w-80">
-                      <strong>{t("comment")}: </strong>
-                      {e.comment === "" ? t("not_set") : e.comment}
-                    </p>
-                  </div>
-                }
-                position="right"
-                showArrow
+              <div
+                className="popover-theme rounded-lg shadow-lg border border-zinc-200 dark:border-zinc-700 p-3 text-sm"
                 style={{
+                  position: "fixed",
+                  top: tooltipPos.top,
+                  left: tooltipPos.left,
+                  zIndex: 9999,
                   pointerEvents: "none",
-                  ...(isRtl(i18n.language)
-                    ? { direction: "rtl" }
-                    : { direction: "ltr" }),
+                  maxWidth: 320,
+                  direction: isRtl(i18n.language) ? "rtl" : "ltr",
                 }}
               >
-                {field(e, i)}
-              </Popover>
+                <div
+                  className="flex justify-between items-center pb-2"
+                  style={{ direction: "ltr" }}
+                >
+                  <p className="me-4 font-bold">{e.name}</p>
+                  <p
+                    className={
+                      "ms-4 font-mono " +
+                      (resolved.isCustom ? "" : resolved.color)
+                    }
+                    style={resolved.isCustom ? { color: resolved.color } : {}}
+                  >
+                    {e.type +
+                      ((resolved.isSized || resolved.hasPrecision) &&
+                      e.size &&
+                      e.size !== ""
+                        ? "(" + e.size + ")"
+                        : "")}
+                  </p>
+                </div>
+                <hr />
+                {e.primary && (
+                  <Tag color="blue" className="me-2 my-2">
+                    {t("primary_key")}
+                  </Tag>
+                )}
+                {e.unique && (
+                  <Tag color="amber" className="me-2 my-2">
+                    {t("unique")}
+                  </Tag>
+                )}
+                {e.notNull && (
+                  <Tag color="purple" className="me-2 my-2">
+                    {t("not_null")}
+                  </Tag>
+                )}
+                {e.increment && (
+                  <Tag color="green" className="me-2 my-2">
+                    {t("autoincrement")}
+                  </Tag>
+                )}
+                {reference && (
+                  <Tag color="light-blue" className="me-2 my-2">
+                    {t("foreign_key")}
+                  </Tag>
+                )}
+                {reference && (
+                  <p>
+                    <strong>{t("references")}: </strong>
+                    {reference.tableName}({reference.fieldName})
+                  </p>
+                )}
+                <p>
+                  <strong>{t("default_value")}: </strong>
+                  {e.default === "" ? t("not_set") : e.default}
+                </p>
+                <p className="max-w-80">
+                  <strong>{t("comment")}: </strong>
+                  {e.comment === "" ? t("not_set") : e.comment}
+                </p>
+              </div>
             );
-          })}
-        </div>
-      </foreignObject>
+          })(),
+          document.body,
+        )}
       {isSideSheetEditorVisible && (
         <SideSheet
           title={t("edit")}
@@ -584,20 +650,24 @@ function Table({
         onPointerEnter={(e) => {
           if (!e.isPrimary) return;
 
-          setHoveredField(index);
           setHoveredTable({
             tableId: tableData.id,
             fieldId: fieldData.id,
           });
+          if (
+            e.buttons === 0 &&
+            performance.now() - lastCanvasMotionAt > 250
+          ) {
+            hoveredRowElRef.current = e.currentTarget;
+            setTooltipPos(
+              computeTooltipPos(e.currentTarget.getBoundingClientRect()),
+            );
+            setHoveredField(index);
+          }
         }}
         onPointerLeave={(e) => {
           if (!e.isPrimary) return;
-
-          setHoveredField(null);
-          setHoveredTable({
-            tableId: null,
-            fieldId: null,
-          });
+          clearHover();
         }}
         onPointerDown={(e) => {
           // Required for onPointerLeave to trigger when a touch pointer leaves

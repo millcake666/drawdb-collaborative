@@ -194,6 +194,8 @@ export default function ControlPanel({
           updateArea(element.id, element.undo);
         } else if (element.type === ObjectType.NOTE) {
           updateNote(element.id, element.undo);
+        } else if (element.type === ObjectType.RELATIONSHIP) {
+          updateRelationship(element.id, element.undo);
         }
       }
       setRedoStack((prev) => [...prev, a]);
@@ -394,6 +396,8 @@ export default function ControlPanel({
           updateArea(element.id, element.redo);
         } else if (element.type === ObjectType.NOTE) {
           updateNote(element.id, element.redo);
+        } else if (element.type === ObjectType.RELATIONSHIP) {
+          updateRelationship(element.id, element.redo);
         }
       }
       setUndoStack((prev) => [...prev, a]);

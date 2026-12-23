@@ -421,9 +421,21 @@ function polylineHitsObstacles(points, obstacles, pad = OBSTACLE_PAD) {
 function polylineLength(points) {
   let len = 0;
   for (let i = 0; i < points.length - 1; i++) {
-    len += Math.abs(points[i + 1].x - points[i].x) + Math.abs(points[i + 1].y - points[i].y);
+    len += Math.hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y);
   }
   return len;
+}
+
+function dedupeAdjacentPoints(rawPoints) {
+  const points = [];
+  for (const p of rawPoints) {
+    const last = points[points.length - 1];
+    if (last && Math.hypot(last.x - p.x, last.y - p.y) < 0.5) {
+      continue;
+    }
+    points.push({ x: p.x, y: p.y });
+  }
+  return points;
 }
 
 function simplifyPoints(rawPoints) {
@@ -450,8 +462,14 @@ function simplifyPoints(rawPoints) {
   return points;
 }
 
-export function pointsToRoundedSvgPath(rawPoints, radius = CORNER_RADIUS) {
-  const points = simplifyPoints(rawPoints);
+export function pointsToRoundedSvgPath(
+  rawPoints,
+  radius = CORNER_RADIUS,
+  { preserveCollinear = false } = {},
+) {
+  const points = preserveCollinear
+    ? dedupeAdjacentPoints(rawPoints)
+    : simplifyPoints(rawPoints);
   if (points.length < 2) return "";
   if (points.length === 2) {
     return `M ${points[0].x} ${points[0].y} L ${points[1].x} ${points[1].y}`;
@@ -470,8 +488,10 @@ export function pointsToRoundedSvgPath(rawPoints, radius = CORNER_RADIUS) {
     const dy2 = next.y - curr.y;
     const len2 = Math.hypot(dx2, dy2);
 
+    const cross =
+      len1 > 0 && len2 > 0 ? Math.abs(dx1 * dy2 - dy1 * dx2) / (len1 * len2) : 0;
     const r = Math.min(radius, len1 / 2, len2 / 2);
-    if (r < 1) {
+    if (r < 1 || cross < 0.02) {
       d += ` L ${curr.x} ${curr.y}`;
       continue;
     }
@@ -647,6 +667,11 @@ export function routeRelationships({
       showComments,
     );
 
+    if (Array.isArray(rel.waypoints) && rel.waypoints.length > 0) {
+      items.push({ rel, sKey, eKey, sRect, eRect, y1, y2, mode: "custom" });
+      continue;
+    }
+
     if (sKey === eKey) {
       const idx = selfLoopCount.get(sKey) ?? 0;
       selfLoopCount.set(sKey, idx + 1);
@@ -689,6 +714,53 @@ export function routeRelationships({
   for (const item of items) {
     const { rel, sKey, eKey, sRect, eRect, y1, y2, mode } = item;
     let rawPoints;
+
+    if (mode === "custom") {
+      const firstWp = rel.waypoints[0];
+      const lastWp = rel.waypoints[rel.waypoints.length - 1];
+      const startAnchor = {
+        x: firstWp.x >= sRect.cx ? sRect.right : sRect.x,
+        y: y1,
+      };
+      const endAnchor = {
+        x: lastWp.x >= eRect.cx ? eRect.right : eRect.x,
+        y: y2,
+      };
+      const customPoints = [
+        startAnchor,
+        ...rel.waypoints.map((p) => ({ x: p.x, y: p.y })),
+        endAnchor,
+      ];
+      const totalLen = polylineLength(customPoints);
+      const offset = Math.min(CARDINALITY_OFFSET, Math.max(12, totalLen * 0.2));
+      const startCardinality = pointAlongPolyline(customPoints, offset);
+      const endCardinality = pointAlongPolyline(
+        customPoints,
+        Math.max(0, totalLen - offset),
+      );
+      const labelPoint = longestSegmentMidpoint(customPoints);
+      const path = pointsToRoundedSvgPath(customPoints, CORNER_RADIUS, {
+        preserveCollinear: true,
+      });
+
+      result.set(rel.id, {
+        id: rel.id,
+        name: rel.name || "",
+        path,
+        points: customPoints,
+        totalLen,
+        labelPoint,
+        startCardinality,
+        endCardinality,
+        labelText: "",
+        labelWidth: 0,
+        labelHeight: 0,
+        labelRect: null,
+        labelOverflow: false,
+        isCustom: true,
+      });
+      continue;
+    }
 
     if (mode === "self") {
       const loopX = sRect.right + 32 + item.selfIdx * 22;
@@ -961,6 +1033,7 @@ export function routeRelationships({
       labelHeight: 0,
       labelRect: null,
       labelOverflow: false,
+      isCustom: false,
     });
   }
 

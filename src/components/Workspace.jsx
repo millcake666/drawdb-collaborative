@@ -510,36 +510,59 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
           });
 
         setAutoLayoutProgress({ percent: 98, stage: "Applying positions..." });
+        const relationshipsWithWaypoints = relationships.filter(
+          (r) => Array.isArray(r.waypoints) && r.waypoints.length > 0,
+        );
+        const nextRelationships =
+          relationshipsWithWaypoints.length > 0
+            ? relationships.map((r) =>
+                Array.isArray(r.waypoints) && r.waypoints.length > 0
+                  ? { ...r, waypoints: undefined }
+                  : r,
+              )
+            : relationships;
+
         setUndoStack((prev) => [
           ...prev,
           {
             bulk: true,
-            elements: movableTables.map((tbl) => {
-              const nextPos = positionsById.get(tbl.id) ?? {
-                x: tbl.x,
-                y: tbl.y,
-              };
-              const nextFields = reorderedFieldsById?.get(tbl.id);
-              return {
-                type: ObjectType.TABLE,
-                id: tbl.id,
-                undo: {
+            elements: [
+              ...movableTables.map((tbl) => {
+                const nextPos = positionsById.get(tbl.id) ?? {
                   x: tbl.x,
                   y: tbl.y,
-                  ...(nextFields ? { fields: tbl.fields } : {}),
-                },
-                redo: {
-                  ...nextPos,
-                  ...(nextFields ? { fields: nextFields } : {}),
-                },
-              };
-            }),
+                };
+                const nextFields = reorderedFieldsById?.get(tbl.id);
+                return {
+                  type: ObjectType.TABLE,
+                  id: tbl.id,
+                  undo: {
+                    x: tbl.x,
+                    y: tbl.y,
+                    ...(nextFields ? { fields: tbl.fields } : {}),
+                  },
+                  redo: {
+                    ...nextPos,
+                    ...(nextFields ? { fields: nextFields } : {}),
+                  },
+                };
+              }),
+              ...relationshipsWithWaypoints.map((r) => ({
+                type: ObjectType.RELATIONSHIP,
+                id: r.id,
+                undo: { waypoints: r.waypoints },
+                redo: { waypoints: undefined },
+              })),
+            ],
             message: "Auto layout",
           },
         ]);
         setRedoStack([]);
         setTables(laidOutTables);
-        fitTablesToViewport(laidOutTables, relationships);
+        if (relationshipsWithWaypoints.length > 0) {
+          setRelationships(nextRelationships);
+        }
+        fitTablesToViewport(laidOutTables, nextRelationships);
 
         if (isDiagram && loadedDiagramId && loadedDiagramId !== "blank") {
           if (connectionState === "connected") {
@@ -547,6 +570,7 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
             const nextDoc = {
               ...buildDocument(),
               tables: laidOutTables,
+              references: nextRelationships,
             };
             await sendSnapshot(title, nextDoc);
             setSaveState(State.SAVED);
@@ -593,6 +617,7 @@ export default function WorkSpace({ forcedDiagramId } = {}) {
       setUndoStack,
       setRedoStack,
       setTables,
+      setRelationships,
       fitTablesToViewport,
       isDiagram,
       loadedDiagramId,
